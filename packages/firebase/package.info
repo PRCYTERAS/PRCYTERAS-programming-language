@@ -1,4 +1,0 @@
-name=firebase
-version=1.0.0
-description=Firestore REST dokuman islemleri (Firebase Web API anahtari gerekir)
-entry=firebase.pts

@@ -1,4 +1,0 @@
-name=crypto
-version=1.0.0
-description=SHA, HMAC, AES-CBC/GCM, ChaCha20, PBKDF2 ve rastgele bayt
-entry=crypto.pts

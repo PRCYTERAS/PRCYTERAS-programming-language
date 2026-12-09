@@ -1,4 +1,0 @@
-name=linalg
-version=1.0.0
-description=Vec2 Vec3 Vec4 Mat4 ve Quaternion matematik kutuphanesi
-entry=linalg.pts
