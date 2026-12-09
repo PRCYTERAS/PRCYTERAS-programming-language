@@ -1,14 +1,19 @@
 #define NOMINMAX
 #include <windows.h>
+#include <wininet.h>
+#include <bcrypt.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <io.h>
 #include <limits>
 #include <optional>
 #include <random>
@@ -20,6 +25,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "pcy_optimizer.hpp"
 
 namespace fs = std::filesystem;
 
@@ -77,6 +84,224 @@ static std::string trimPackageText(std::string value) {
     return value.substr(first, last - first);
 }
 
+struct PtsTomlConfig {
+    fs::path file;
+    std::optional<std::string> projectName;
+    std::optional<bool> windowed;
+    std::optional<bool> portable;
+    bool hasRelease = false;
+    std::optional<fs::path> optTool;
+    std::optional<fs::path> compiler;
+    std::optional<std::vector<std::string>> passes;
+    std::optional<std::vector<std::string>> flags;
+    std::optional<fs::path> pgoProfile;
+};
+
+static std::string stripTomlComment(const std::string& line) {
+    bool quoted = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') quoted = false;
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == '#') {
+            return line.substr(0, i);
+        }
+    }
+    return line;
+}
+
+static bool tomlArrayIsComplete(const std::string& value) {
+    bool quoted = false;
+    bool escaped = false;
+    int depth = 0;
+    for (const char c : value) {
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') quoted = false;
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == '[') {
+            ++depth;
+        } else if (c == ']') {
+            if (--depth == 0) return true;
+            if (depth < 0) return true;
+        }
+    }
+    return false;
+}
+
+static std::string parseTomlStringAt(const std::string& value, std::size_t& position) {
+    if (position >= value.size() || value[position] != '"')
+        throw std::runtime_error("TOML dizesi cift tirnak icinde olmali.");
+    ++position;
+    std::string result;
+    while (position < value.size()) {
+        const char c = value[position++];
+        if (c == '"') return result;
+        if (c != '\\') {
+            result.push_back(c);
+            continue;
+        }
+        if (position >= value.size()) throw std::runtime_error("TOML dizesinde eksik kacis dizisi.");
+        switch (value[position++]) {
+        case '"': result.push_back('"'); break;
+        case '\\': result.push_back('\\'); break;
+        case 'b': result.push_back('\b'); break;
+        case 'f': result.push_back('\f'); break;
+        case 'n': result.push_back('\n'); break;
+        case 'r': result.push_back('\r'); break;
+        case 't': result.push_back('\t'); break;
+        default: throw std::runtime_error("TOML dizesinde desteklenmeyen kacis dizisi.");
+        }
+    }
+    throw std::runtime_error("TOML dizesi kapatilmamis.");
+}
+
+static std::string parseTomlString(const std::string& value) {
+    std::size_t position = 0;
+    const std::string result = parseTomlStringAt(value, position);
+    if (!trimPackageText(value.substr(position)).empty())
+        throw std::runtime_error("TOML dizesinden sonra beklenmeyen veri var.");
+    return result;
+}
+
+static bool parseTomlBoolean(const std::string& value) {
+    if (value == "true") return true;
+    if (value == "false") return false;
+    throw std::runtime_error("TOML boolean degeri true veya false olmali.");
+}
+
+static std::vector<std::string> parseTomlStringArray(const std::string& value) {
+    std::size_t position = 0;
+    while (position < value.size() && std::isspace(static_cast<unsigned char>(value[position]))) ++position;
+    if (position >= value.size() || value[position++] != '[')
+        throw std::runtime_error("TOML dizi degeri '[' ile baslamali.");
+    std::vector<std::string> result;
+    for (;;) {
+        while (position < value.size() && std::isspace(static_cast<unsigned char>(value[position]))) ++position;
+        if (position >= value.size()) throw std::runtime_error("TOML dizisi kapatilmamis.");
+        if (value[position] == ']') {
+            ++position;
+            break;
+        }
+        result.push_back(parseTomlStringAt(value, position));
+        while (position < value.size() && std::isspace(static_cast<unsigned char>(value[position]))) ++position;
+        if (position < value.size() && value[position] == ',') {
+            ++position;
+            continue;
+        }
+        if (position < value.size() && value[position] == ']') {
+            ++position;
+            break;
+        }
+        throw std::runtime_error("TOML dizi elemanlari virgul ile ayrilmali.");
+    }
+    if (!trimPackageText(value.substr(position)).empty())
+        throw std::runtime_error("TOML dizisinden sonra beklenmeyen veri var.");
+    return result;
+}
+
+static fs::path tomlUtf8Path(const std::string& value) {
+    std::u8string encoded;
+    encoded.reserve(value.size());
+    for (const unsigned char byte : value) encoded.push_back(static_cast<char8_t>(byte));
+    return fs::path(encoded);
+}
+
+static fs::path resolveTomlPath(const fs::path& configFile, const std::string& value) {
+    if (value.empty()) throw std::runtime_error("TOML arac/profil yolu bos olamaz.");
+    const fs::path input = tomlUtf8Path(value);
+    return fs::absolute(input.is_absolute() ? input : configFile.parent_path() / input).lexically_normal();
+}
+
+static PtsTomlConfig readPtsToml(const fs::path& configFile) {
+    std::ifstream input(configFile, std::ios::binary);
+    if (!input) throw std::runtime_error("pts.toml dosyasi okunamadi: " + configFile.string());
+    PtsTomlConfig config;
+    config.file = fs::absolute(configFile).lexically_normal();
+    std::string section;
+    std::unordered_set<std::string> seenKeys;
+    std::string line;
+    std::size_t lineNumber = 0;
+    std::string pendingKey;
+    std::string pendingValue;
+    std::size_t pendingLine = 0;
+    auto applyValue = [&](const std::string& key, const std::string& rawValue, std::size_t sourceLine) {
+        const std::string identity = section + "." + key;
+        if (!seenKeys.insert(identity).second)
+            throw std::runtime_error("pts.toml satir " + std::to_string(sourceLine) + ": yinelenen anahtar " + identity);
+        try {
+            if (section == "project") {
+                if (key == "name") config.projectName = parseTomlString(rawValue);
+                else if (key == "windowed") config.windowed = parseTomlBoolean(rawValue);
+                else if (key == "portable") config.portable = parseTomlBoolean(rawValue);
+                else throw std::runtime_error("desteklenmeyen [project] anahtari: " + key);
+            } else if (section == "release") {
+                if (key == "opt_tool") config.optTool = resolveTomlPath(config.file, parseTomlString(rawValue));
+                else if (key == "compiler") config.compiler = resolveTomlPath(config.file, parseTomlString(rawValue));
+                else if (key == "passes") config.passes = parseTomlStringArray(rawValue);
+                else if (key == "flags") config.flags = parseTomlStringArray(rawValue);
+                else if (key == "pgo_profile") config.pgoProfile = resolveTomlPath(config.file, parseTomlString(rawValue));
+                else throw std::runtime_error("desteklenmeyen [release] anahtari: " + key);
+            }
+        } catch (const std::exception& error) {
+            throw std::runtime_error("pts.toml satir " + std::to_string(sourceLine) + ": " + error.what());
+        }
+    };
+    while (std::getline(input, line)) {
+        ++lineNumber;
+        if (lineNumber == 1 && line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xef &&
+            static_cast<unsigned char>(line[1]) == 0xbb &&
+            static_cast<unsigned char>(line[2]) == 0xbf)
+            line.erase(0, 3);
+        std::string content = trimPackageText(stripTomlComment(line));
+        if (content.empty()) continue;
+        if (!pendingKey.empty()) {
+            pendingValue += " " + content;
+            if (!tomlArrayIsComplete(pendingValue)) continue;
+            applyValue(pendingKey, pendingValue, pendingLine);
+            pendingKey.clear();
+            pendingValue.clear();
+            continue;
+        }
+        if (content.front() == '[') {
+            if (content.size() < 3 || content.back() != ']' || content[1] == '[')
+                throw std::runtime_error("pts.toml satir " + std::to_string(lineNumber) + ": tablo basligi gecersiz.");
+            section = trimPackageText(content.substr(1, content.size() - 2));
+            if (section == "release") config.hasRelease = true;
+            continue;
+        }
+        const std::size_t equals = content.find('=');
+        if (equals == std::string::npos)
+            throw std::runtime_error("pts.toml satir " + std::to_string(lineNumber) + ": anahtar = deger bekleniyordu.");
+        if (section != "project" && section != "release") continue;
+        const std::string key = trimPackageText(content.substr(0, equals));
+        const std::string value = trimPackageText(content.substr(equals + 1));
+        if (key.empty() || value.empty())
+            throw std::runtime_error("pts.toml satir " + std::to_string(lineNumber) + ": anahtar veya deger bos.");
+        if (value.front() == '[' && !tomlArrayIsComplete(value)) {
+            pendingKey = key;
+            pendingValue = value;
+            pendingLine = lineNumber;
+        } else {
+            applyValue(key, value, lineNumber);
+        }
+    }
+    if (!pendingKey.empty())
+        throw std::runtime_error("pts.toml satir " + std::to_string(pendingLine) + ": TOML dizisi kapatilmamis.");
+    if (input.bad()) throw std::runtime_error("pts.toml okunurken disk hatasi olustu: " + configFile.string());
+    if (config.passes && config.passes->empty())
+        throw std::runtime_error("pts.toml [release].passes bos olamaz.");
+    return config;
+}
+
 static std::unordered_map<std::string, std::string> readPackageInfo(const fs::path& directory) {
     std::unordered_map<std::string, std::string> info;
     std::ifstream input(directory / L"package.info", std::ios::binary);
@@ -104,19 +329,237 @@ static std::wstring asciiWide(const std::string& text) {
 static bool validPackageName(const std::wstring& name) {
     if (name.empty() || name == L"." || name == L"..") return false;
     for (const wchar_t c : name) {
-        if (!(std::iswalnum(c) || c == L'-' || c == L'_' || c == L'.')) return false;
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+              (c >= L'0' && c <= L'9') || c == L'-' || c == L'_' || c == L'.')) return false;
     }
     return name.find(L"..") == std::wstring::npos;
 }
 
-static void installBundledPackage(const std::wstring& name) {
+static void downloadRegistryFile(const std::wstring& url, const fs::path& destination, std::uint64_t pinnedTotal = 0) {
+    constexpr std::uint64_t maximumPackageFile = 16ull * 1024ull * 1024ull;
+    HINTERNET session = InternetOpenW(L"PRCYTERAS-Cargo/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (!session) throw std::runtime_error("Windows HTTPS oturumu baslatilamadi (WinINet " + std::to_string(GetLastError()) + ").");
+    HINTERNET response = nullptr;
+    try {
+        response = InternetOpenUrlW(session, url.c_str(), nullptr, 0,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE, 0);
+        if (!response) throw std::runtime_error("Manifestteki resmi upstream HTTPS kaynagina baglanilamadi (WinINet " + std::to_string(GetLastError()) + ").");
+        DWORD status = 0;
+        DWORD statusSize = sizeof(status);
+        if (!HttpQueryInfoW(response, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &statusSize, nullptr) || status != HTTP_STATUS_OK)
+            throw std::runtime_error("Upstream HTTP 200 dondurmedi (durum " + std::to_string(status) + ").");
+
+        DWORD contentLength = 0;
+        DWORD contentLengthSize = sizeof(contentLength);
+        const bool totalKnown = HttpQueryInfoW(response, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER,
+            &contentLength, &contentLengthSize, nullptr) != FALSE;
+        if (pinnedTotal > maximumPackageFile)
+            throw std::runtime_error("Manifestte sabitlenen paket dosyasi 16 MiB boyut sinirini asiyor.");
+        if (totalKnown && pinnedTotal && contentLength != pinnedTotal)
+            throw std::runtime_error("Sunucunun bildirdigi Content-Length manifestte sabitlenen boyutla eslesmiyor.");
+        if (totalKnown && static_cast<std::uint64_t>(contentLength) > maximumPackageFile)
+            throw std::runtime_error("Uzak paket dosyasi 16 MiB boyut sinirini asiyor.");
+        const std::uint64_t progressTotal = totalKnown ? contentLength : pinnedTotal;
+
+        std::ofstream output(destination, std::ios::binary | std::ios::trunc);
+        if (!output) throw std::runtime_error("Indirme dosyasi olusturulamadi: " + destination.string());
+        std::array<char, 64 * 1024> buffer{};
+        std::uint64_t received = 0;
+        DWORD read = 0;
+        const wchar_t spinner[] = L"|/-\\";
+        unsigned spin = 0;
+        while (true) {
+            if (!InternetReadFile(response, buffer.data(), static_cast<DWORD>(buffer.size()), &read))
+                throw std::runtime_error("Paket aktarimi kesildi (WinINet " + std::to_string(GetLastError()) + ").");
+            if (read == 0) break;
+            received += read;
+            if (received > maximumPackageFile) throw std::runtime_error("Uzak paket dosyasi 16 MiB boyut sinirini asiyor.");
+            output.write(buffer.data(), static_cast<std::streamsize>(read));
+            if (!output) throw std::runtime_error("Indirilen paket diske yazilamadi.");
+            if (progressTotal > 0) {
+                const unsigned percent = static_cast<unsigned>(std::min<std::uint64_t>(100, received * 100 / progressTotal));
+                const unsigned filled = percent / 2;
+                std::wcerr << L"\r[" << std::wstring(filled, L'#') << std::wstring(50 - filled, L' ') << L"] "
+                           << percent << L"%  " << received << L" / " << progressTotal << L" bayt" << std::flush;
+            } else {
+                std::wcerr << L"\rIndiriliyor " << spinner[spin++ % 4] << L"  " << received
+                           << L" bayt (sunucu toplam boyutu bildirmedi; yuzde hesaplanamaz)" << std::flush;
+            }
+        }
+        output.close();
+        if (!output) throw std::runtime_error("Indirilen paket dosyasi tamamlanamadi.");
+        if (totalKnown && received != contentLength)
+            throw std::runtime_error("Indirme boyut dogrulamasi basarisiz: beklenen " + std::to_string(contentLength) +
+                ", alinan " + std::to_string(received) + " bayt.");
+        if (pinnedTotal && received != pinnedTotal)
+            throw std::runtime_error("Indirme boyutu manifestte sabitlenen upstream boyutuyla eslesmiyor: beklenen " +
+                std::to_string(pinnedTotal) + ", alinan " + std::to_string(received) + " bayt.");
+        if (received == 0) throw std::runtime_error("Uzak paket dosyasi bos.");
+        std::wcerr << L"\r" << std::wstring(100, L' ') << L"\r" << std::flush;
+    } catch (...) {
+        if (response) InternetCloseHandle(response);
+        InternetCloseHandle(session);
+        std::error_code ignored;
+        fs::remove(destination, ignored);
+        throw;
+    }
+    if (response) InternetCloseHandle(response);
+    InternetCloseHandle(session);
+}
+
+static std::string sha256FileHex(const fs::path& path) {
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    DWORD objectLength = 0;
+    DWORD resultLength = 0;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
+        throw std::runtime_error("SHA-256 dogrulayicisi baslatilamadi.");
+    try {
+        if (BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectLength), sizeof(objectLength), &resultLength, 0) != 0)
+            throw std::runtime_error("SHA-256 hash alani boyutu okunamadi.");
+        std::vector<UCHAR> hashObject(objectLength);
+        if (BCryptCreateHash(algorithm, &hash, hashObject.data(), objectLength, nullptr, 0, 0) != 0)
+            throw std::runtime_error("SHA-256 hash nesnesi olusturulamadi.");
+        std::ifstream input(path, std::ios::binary);
+        if (!input) throw std::runtime_error("Indirilen upstream dosyasi hash icin acilamadi.");
+        std::vector<UCHAR> buffer(64 * 1024);
+        while (input) {
+            input.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+            const auto count = input.gcount();
+            if (count > 0 && BCryptHashData(hash, buffer.data(), static_cast<ULONG>(count), 0) != 0)
+                throw std::runtime_error("SHA-256 hash verisi islenemedi.");
+        }
+        if (!input.eof()) throw std::runtime_error("Upstream dosyasi hash hesaplanirken okunamadi.");
+        std::array<UCHAR, 32> digest{};
+        if (BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) != 0)
+            throw std::runtime_error("SHA-256 sonucu alinamadi.");
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string output;
+        output.reserve(64);
+        for (const UCHAR byte : digest) { output.push_back(hex[byte >> 4]); output.push_back(hex[byte & 0x0f]); }
+        BCryptDestroyHash(hash);
+        hash = nullptr;
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+        algorithm = nullptr;
+        return output;
+    } catch (...) {
+        if (hash) BCryptDestroyHash(hash);
+        if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+        throw;
+    }
+}
+
+static std::wstring powershellLiteral(const std::wstring& value) {
+    std::wstring escaped = value;
+    std::size_t at = 0;
+    while ((at = escaped.find(L'\'', at)) != std::wstring::npos) { escaped.insert(at, 1, L'\''); at += 2; }
+    return L"'" + escaped + L"'";
+}
+
+static std::wstring powershellEncodedCommand(const std::wstring& script) {
+    static constexpr char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const auto* bytes = reinterpret_cast<const unsigned char*>(script.data());
+    const std::size_t byteCount = script.size() * sizeof(wchar_t);
+    std::string encoded;
+    encoded.reserve(((byteCount + 2) / 3) * 4);
+    for (std::size_t i = 0; i < byteCount; i += 3) {
+        const std::uint32_t a = bytes[i];
+        const std::uint32_t b = i + 1 < byteCount ? bytes[i + 1] : 0;
+        const std::uint32_t c = i + 2 < byteCount ? bytes[i + 2] : 0;
+        const std::uint32_t triple = (a << 16) | (b << 8) | c;
+        encoded.push_back(base64[(triple >> 18) & 63]);
+        encoded.push_back(base64[(triple >> 12) & 63]);
+        encoded.push_back(i + 1 < byteCount ? base64[(triple >> 6) & 63] : '=');
+        encoded.push_back(i + 2 < byteCount ? base64[triple & 63] : '=');
+    }
+    return std::wstring(encoded.begin(), encoded.end());
+}
+
+static void extractPinnedZipArchive(const fs::path& archive, const fs::path& destination) {
+    std::error_code error;
+    fs::create_directories(destination.parent_path(), error);
+    if (error) throw std::runtime_error("Upstream kaynak klasoru olusturulamadi: " + error.message());
+    const fs::path errorPath = destination.parent_path() / L".upstream-tree-error.txt";
+    std::error_code ignored;
+    fs::remove(errorPath, ignored);
+    const std::wstring script = L"$ErrorActionPreference='Stop'; try { Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(" +
+        powershellLiteral(archive.wstring()) + L", " + powershellLiteral(destination.wstring()) + L") } catch { [IO.File]::WriteAllText(" +
+        powershellLiteral(errorPath.wstring()) + L", ($_ | Out-String)); exit 1 }";
+    std::wstring command = L"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + powershellEncodedCommand(script);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
+        throw std::runtime_error("Upstream kaynak arsivini acmak icin PowerShell baslatilamadi.");
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    if (exitCode != 0) {
+        std::ifstream details(errorPath, std::ios::binary);
+        std::string detail((std::istreambuf_iterator<char>(details)), std::istreambuf_iterator<char>());
+        fs::remove(errorPath, error);
+        throw std::runtime_error("Upstream ZIP kaynak agaci acilamadi (PowerShell cikis kodu " + std::to_string(exitCode) + "). " + detail);
+    }
+    fs::remove(errorPath, error);
+}
+
+static void extractPinnedZipEntry(const fs::path& archive, const fs::path& extractionDir,
+                                 const std::wstring& entryName, const fs::path& destination) {
+    std::error_code error;
+    fs::create_directories(extractionDir, error);
+    if (error) throw std::runtime_error("Upstream arsiv cikarma klasoru olusturulamadi: " + error.message());
+    const fs::path errorPath = extractionDir.parent_path() / L".upstream-extract-error.txt";
+    std::error_code ignored;
+    fs::remove(errorPath, ignored);
+    const std::wstring script = L"$ErrorActionPreference='Stop'; try { Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(" +
+        powershellLiteral(archive.wstring()) + L", " + powershellLiteral(extractionDir.wstring()) + L"); $f=@(Get-ChildItem -LiteralPath " +
+        powershellLiteral(extractionDir.wstring()) + L" -Filter " + powershellLiteral(entryName) +
+        L" -File -Recurse); if($f.Count -ne 1){exit 41}; Copy-Item -LiteralPath $f[0].FullName -Destination " +
+        powershellLiteral(destination.wstring()) + L" -Force; if(!(Test-Path -LiteralPath " +
+        powershellLiteral(destination.wstring()) + L" -PathType Leaf)){exit 42} } catch { [IO.File]::WriteAllText(" +
+        powershellLiteral(errorPath.wstring()) + L", ($_ | Out-String)); exit 1 }";
+    std::wstring command = L"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + powershellEncodedCommand(script);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        fs::remove_all(extractionDir, error);
+        throw std::runtime_error("ZIP dosyasini acmak icin Windows PowerShell baslatilamadi.");
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    fs::remove_all(extractionDir, error);
+    if (exitCode != 0) {
+        std::ifstream details(errorPath, std::ios::binary);
+        std::string detail((std::istreambuf_iterator<char>(details)), std::istreambuf_iterator<char>());
+        fs::remove(errorPath, error);
+        throw std::runtime_error("Upstream ZIP cikarimi basarisiz oldu (PowerShell cikis kodu " + std::to_string(exitCode) + "). " + detail);
+    }
+    fs::remove(errorPath, error);
+}
+
+static void installPackageFromSource(const std::wstring& name, const fs::path& bundled) {
     if (!validPackageName(name))
         throw std::runtime_error("Gecersiz paket adi. Yalnizca harf, rakam, nokta, tire ve alt cizgi kullanin.");
-    const fs::path bundled = bundledPackagesRoot() / name;
     if (bundled.empty() || !fs::is_directory(bundled))
-        throw std::runtime_error("Paket bulunamadi: " + std::string(name.begin(), name.end()) + ". Mevcut paketler icin: pts cargo search");
+        throw std::runtime_error("Paket kaynak klasoru bulunamadi: " + std::string(name.begin(), name.end()));
     const auto info = readPackageInfo(bundled);
+    const auto manifestName = info.find("name");
+    if (manifestName == info.end() || manifestName->second != std::string(name.begin(), name.end()))
+        throw std::runtime_error("Paket manifestindeki ad istenen paketle eslesmiyor.");
     const std::string entry = packageEntryName(info, name);
+    const fs::path entryPath(entry);
+    if (entry.empty() || entryPath.has_parent_path() || entryPath.filename() != entryPath || entryPath.extension() != ".pts")
+        throw std::runtime_error("Paket manifestindeki entry yalnizca guvenli bir .pts dosya adi olabilir.");
     if (!fs::exists(bundled / fs::path(entry)))
         throw std::runtime_error("Paket giris dosyasi bulunamadi: " + entry);
     const fs::path root = installedPackagesRoot();
@@ -170,6 +613,176 @@ static void installBundledPackage(const std::wstring& name) {
     std::wcout << L" -> " << target.wstring() << L"\n";
 }
 
+static std::wstring quoteArg(const std::wstring& value);
+static DWORD runProcess(const std::wstring& app, const std::wstring& args);
+static std::wstring executablePath();
+
+static void installBundledPackage(const std::wstring& name) {
+    if (!validPackageName(name))
+        throw std::runtime_error("Gecersiz paket adi. Yalnizca ASCII harf, rakam, nokta, tire ve alt cizgi kullanin.");
+    const fs::path bundledPackage = bundledPackagesRoot() / fs::path(name);
+    if (!fs::is_directory(bundledPackage))
+        throw std::runtime_error("Paket dagitim katalogunda yok; uzak veya benzer isimli paket kurulmayacak: " + std::string(name.begin(), name.end()));
+    const fs::path temp = fs::temp_directory_path() /
+        (L"prcyteras-cargo-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const fs::path packageDir = temp / name;
+    std::error_code error;
+    fs::create_directories(temp, error);
+    if (error) throw std::runtime_error("Paket hazirlik klasoru olusturulamadi: " + error.message());
+    try {
+        std::wcout << L"Dagitimla gelen PTS paketi: " << name << L"\n";
+        fs::copy(bundledPackage, packageDir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
+        if (error) throw std::runtime_error("Yerel PTS paketi gecici alana kopyalanamadi: " + error.message());
+        const auto info = readPackageInfo(packageDir);
+        const auto manifestName = info.find("name");
+        if (manifestName == info.end() || manifestName->second != std::string(name.begin(), name.end()))
+            throw std::runtime_error("Yerel package.info gecersiz veya paket adi eslesmiyor.");
+        const auto packageSourceType = info.find("package_source_type");
+        const auto packageSourceLocation = info.find("package_source_location");
+        const auto upstreamType = info.find("upstream_type");
+        const auto upstream = info.find("upstream_url");
+        const auto compatibility = info.find("pts_compatibility");
+        const auto installPolicy = info.find("install_policy");
+        if (packageSourceType == info.end() || packageSourceLocation == info.end() ||
+            upstreamType == info.end() || compatibility == info.end() || installPolicy == info.end())
+            throw std::runtime_error("Paketin kaynak turu/PTS uyumlulugu dogrulanamadi; yanlis kaynak kurmamak icin kurulum durduruldu.");
+        std::wcout << L"PTS paket kaynagi: " << asciiWide(packageSourceType->second) << L"\n"
+                   << L"Paket katalog konumu: " << asciiWide(packageSourceLocation->second) << L"\n"
+                   << L"Upstream turu: " << asciiWide(upstreamType->second) << L"\n";
+        if (upstream != info.end() && !upstream->second.empty() && upstream->second != "none")
+            std::wcout << L"Upstream referansi: " << asciiWide(upstream->second) << L"\n";
+        const auto distributionUrl = info.find("upstream_distribution_url");
+        if (distributionUrl != info.end() && !distributionUrl->second.empty())
+            std::wcout << L"Orijinal SDK dagitim kaydi: " << asciiWide(distributionUrl->second) << L"\n";
+        if (compatibility != info.end())
+            std::wcout << L"PTS uyumlulugu: " << asciiWide(compatibility->second) << L"\n";
+        if (installPolicy != info.end())
+            std::wcout << L"Kaynak notu: " << asciiWide(installPolicy->second) << L"\n";
+        std::wcout << L"Not: PTS modulu bu dagitim paketinden kurulur; upstream dosyasi yalnizca manifestte acikca sabitlenmis ise indirilir.\n";
+        const std::string entry = packageEntryName(info, name);
+        const fs::path entryPath(entry);
+        if (entry.empty() || entryPath.has_parent_path() || entryPath.filename() != entryPath || entryPath.extension() != ".pts")
+            throw std::runtime_error("Yerel manifest guvenli olmayan bir .pts entry bildiriyor.");
+        if (!fs::is_regular_file(packageDir / entryPath))
+            throw std::runtime_error("Yerel paket manifestindeki .pts giris dosyasi yok.");
+        const auto artifactFormat = info.find("upstream_artifact_format");
+        const auto artifactUrl = info.find("upstream_artifact_url");
+        const auto artifactFile = info.find("upstream_artifact_file");
+        const auto artifactSize = info.find("upstream_artifact_size");
+        const auto artifactHash = info.find("upstream_artifact_sha256");
+        const bool hasArtifact = artifactUrl != info.end() && !artifactUrl->second.empty();
+        if (hasArtifact) {
+            if (artifactFormat == info.end() || artifactFile == info.end() || artifactSize == info.end() || artifactHash == info.end())
+                throw std::runtime_error("Upstream artefakt metadata'si eksik veya bu paket icin izinli degil.");
+            const fs::path artifactPath(artifactFile->second);
+            const std::wstring pinnedUrl = asciiWide(artifactUrl->second);
+            auto parseSize = [](const std::string& text) -> std::uint64_t {
+                std::uint64_t value = 0;
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+                if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) throw std::runtime_error("Upstream dosya boyutu metadata'si gecersiz.");
+                return value;
+            };
+            auto verifyFile = [&](const fs::path& file, std::uint64_t expectedBytes, const std::string& expectedDigest) {
+                std::string normalized = expectedDigest;
+                std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (!fs::exists(file) || fs::file_size(file) != expectedBytes || sha256FileHex(file) != normalized)
+                    throw std::runtime_error("Upstream dosya boyutu veya SHA-256 ozeti dogrulanamadi.");
+            };
+            if (artifactPath.empty() || artifactPath.has_parent_path() || artifactPath.filename() != artifactPath)
+                throw std::runtime_error("Upstream artifact dosya adi guvenli degil.");
+            if (name == L"ogg-vorbis" && artifactFormat->second == "raw") {
+                const std::wstring prefix = L"https://raw.githubusercontent.com/nothings/stb/6b5799bae8a1fe3792691ef4b72ae26434c3e799/";
+                const auto bytes = parseSize(artifactSize->second);
+                if (pinnedUrl != prefix + artifactPath.filename().wstring() || artifactPath.extension() != ".c" || bytes != 199371 ||
+                    artifactHash->second != "97a8febc738e6a29fafc8d8bc557c7f17ad3db7ba6544485f59395cc6008b764")
+                    throw std::runtime_error("Ogg Vorbis upstream manifesti sabitlenmis resmî kaynakla eslesmiyor.");
+                std::wcout << L"Orijinal upstream dosyasi indiriliyor: " << artifactPath.wstring() << L"\n";
+                const fs::path destination = packageDir / artifactPath;
+                downloadRegistryFile(pinnedUrl, destination, bytes);
+                verifyFile(destination, bytes, artifactHash->second);
+            } else if (name == L"sqlite" && artifactFormat->second == "zip-entry") {
+                const auto archiveFile = info.find("upstream_archive_file");
+                const auto archiveSize = info.find("upstream_archive_size");
+                const auto archiveHash = info.find("upstream_archive_sha256");
+                constexpr char sqliteUrl[] = "https://www.sqlite.org/2026/sqlite-dll-win-x64-3550000.zip";
+                constexpr char sqliteArchive[] = "sqlite-dll-win-x64-3550000.zip";
+                constexpr char sqliteArchiveHash[] = "7a33322371a02704554eace07eeb93d05f424533bd58ca4208c982d944e5e046";
+                constexpr char sqliteDllHash[] = "1f6993a4eb45403b6bf7145a1f08193634aea21b69b84ee8ce5ce2861e7ac94d";
+                if (archiveFile == info.end() || archiveSize == info.end() || archiveHash == info.end() ||
+                    artifactFile->second != "sqlite3.dll" || pinnedUrl != asciiWide(sqliteUrl) || archiveFile->second != sqliteArchive ||
+                    parseSize(archiveSize->second) != 1482779 || archiveHash->second != sqliteArchiveHash ||
+                    parseSize(artifactSize->second) != 3589632 || artifactHash->second != sqliteDllHash)
+                    throw std::runtime_error("SQLite upstream manifesti resmi, sabitlenmis SQLite 3.55.0 x64 artefaktiyla eslesmiyor.");
+                const fs::path archivePath = packageDir / archiveFile->second;
+                std::wcout << L"Orijinal upstream arsivi indiriliyor: " << archivePath.filename().wstring() << L"\n";
+                downloadRegistryFile(pinnedUrl, archivePath, 1482779);
+                verifyFile(archivePath, 1482779, sqliteArchiveHash);
+                const fs::path dllPath = packageDir / artifactPath;
+                extractPinnedZipEntry(archivePath, packageDir / L".sqlite-extract", L"sqlite3.dll", dllPath);
+                verifyFile(dllPath, 3589632, sqliteDllHash);
+            } else if (name == L"argon2" && artifactFormat->second == "zip-tree") {
+                constexpr char argon2Url[] = "https://github.com/P-H-C/phc-winner-argon2/archive/f57e61e19229e23c4445b85494dbf7c07de721cb.zip";
+                constexpr char argon2Archive[] = "phc-winner-argon2.zip";
+                constexpr char argon2ArchiveHash[] = "8ef5ee0b45e69d6ddcf5e91d79c8227c0f3da1803a0eadb4a865a56ae38e88ef";
+                constexpr char argon2SourceRoot[] = "phc-winner-argon2-f57e61e19229e23c4445b85494dbf7c07de721cb";
+                if (artifactFile->second != argon2Archive || pinnedUrl != asciiWide(argon2Url) ||
+                    parseSize(artifactSize->second) != 1548417 || artifactHash->second != argon2ArchiveHash)
+                    throw std::runtime_error("Argon2 upstream manifesti sabitlenmis PHC referans arsiviyle eslesmiyor.");
+                const fs::path archivePath = packageDir / artifactFile->second;
+                std::wcout << L"Orijinal upstream kaynak arsivi indiriliyor: " << archivePath.filename().wstring() << L"\n";
+                downloadRegistryFile(pinnedUrl, archivePath, 1548417);
+                verifyFile(archivePath, 1548417, argon2ArchiveHash);
+                const fs::path upstreamRoot = packageDir / L"upstream";
+                extractPinnedZipArchive(archivePath, upstreamRoot);
+                const fs::path sourceRoot = upstreamRoot / argon2SourceRoot;
+                for (const fs::path& required : {fs::path(L"LICENSE"), fs::path(L"include/argon2.h"),
+                    fs::path(L"src/argon2.c"), fs::path(L"src/core.c"), fs::path(L"src/ref.c"),
+                    fs::path(L"src/thread.c"), fs::path(L"src/encoding.c"), fs::path(L"src/blake2/blake2b.c")}) {
+                    if (!fs::is_regular_file(sourceRoot / required))
+                        throw std::runtime_error("PHC Argon2 arsivinde gerekli upstream kaynak dosyasi bulunamadi: " + required.string());
+                }
+                const fs::path zigCompiler = fs::path(executablePath()).parent_path() / L"zig" / L"zig.exe";
+                if (!fs::is_regular_file(zigCompiler))
+                    throw std::runtime_error("Argon2 upstream C kaynaklarini derlemek icin dagitimdaki zig\\zig.exe gerekli.");
+                const fs::path objectDirectory = packageDir / L".argon2-objects";
+                fs::create_directories(objectDirectory);
+                const std::array<fs::path, 6> argon2Sources = {
+                    sourceRoot / L"src/argon2.c", sourceRoot / L"src/core.c", sourceRoot / L"src/blake2/blake2b.c",
+                    sourceRoot / L"src/thread.c", sourceRoot / L"src/encoding.c", sourceRoot / L"src/ref.c"};
+                std::vector<fs::path> objects;
+                for (std::size_t index = 0; index < argon2Sources.size(); ++index) {
+                    const fs::path object = objectDirectory / (L"argon2-" + std::to_wstring(index) + L".o");
+                    const std::wstring args = L"cc -target x86_64-windows-gnu -O3 -std=c89 -DARGON2_NO_THREADS -I " +
+                        quoteArg((sourceRoot / L"include").wstring()) + L" -I " + quoteArg((sourceRoot / L"src").wstring()) +
+                        L" -c " + quoteArg(argon2Sources[index].wstring()) + L" -o " + quoteArg(object.wstring());
+                    const DWORD compileCode = runProcess(zigCompiler.wstring(), args);
+                    if (compileCode != 0) throw std::runtime_error("PHC Argon2 upstream C kaynak derlemesi basarisiz oldu.");
+                    objects.push_back(object);
+                }
+                const fs::path argon2Library = sourceRoot / L"lib" / L"libargon2.a";
+                fs::create_directories(argon2Library.parent_path());
+                std::wstring archiveArgs = L"ar rcs " + quoteArg(argon2Library.wstring());
+                for (const fs::path& object : objects) archiveArgs += L" " + quoteArg(object.wstring());
+                const DWORD archiveCode = runProcess(zigCompiler.wstring(), archiveArgs);
+                if (archiveCode != 0 || !fs::is_regular_file(argon2Library))
+                    throw std::runtime_error("PHC Argon2 upstream static kutuphanesi olusturulamadi.");
+                std::error_code cleanupObjects;
+                fs::remove_all(objectDirectory, cleanupObjects);
+                if (cleanupObjects) throw std::runtime_error("Argon2 derleme ara dosyalari temizlenemedi: " + cleanupObjects.message());
+            } else {
+                throw std::runtime_error("Bu upstream artefakt tipi icin PTS kurulum baglantisi tanimli degil.");
+            }
+        }
+        installPackageFromSource(name, packageDir);
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove_all(temp, ignored);
+        throw;
+    }
+    std::error_code ignored;
+    fs::remove_all(temp, ignored);
+}
+
 static int installAllBundledPackages() {
     const fs::path root = bundledPackagesRoot();
     if (root.empty() || !fs::is_directory(root)) throw std::runtime_error("Yerel paket katalogu bulunamadi.");
@@ -187,11 +800,11 @@ static int installAllBundledPackages() {
             ++installed;
         } catch (const std::exception& error) {
             failures.emplace_back(name, error.what());
-            std::wcerr << L"HATA: " << name << L" kurulamadi; katalogdaki diger paketlere devam ediliyor.\n";
+            std::wcerr << L"HATA: " << name << L" kurulamadi; diger paketlere devam ediliyor.\n";
             std::cerr << "  " << error.what() << "\n";
         }
     }
-    std::wcout << L"Sonuc: " << installed << L"/" << names.size() << L" yerel paket kaynagi kuruldu/guncellendi.";
+    std::wcout << L"Sonuc: " << installed << L"/" << names.size() << L" dagitim PTS paketi kuruldu; tanimli upstream dosyalari indirildi ve dogrulandi.";
     if (!failures.empty()) std::wcout << L" " << failures.size() << L" paket basarisiz.";
     std::wcout << L"\n";
     return failures.empty() ? 0 : 1;
@@ -228,6 +841,7 @@ static int searchBundledPackages() {
         std::wcout << L"Gomulu paket bulunamadi.\n";
         return 0;
     }
+
     std::vector<fs::path> packages;
     for (const auto& entry : fs::directory_iterator(root)) if (entry.is_directory()) packages.push_back(entry.path());
     std::sort(packages.begin(), packages.end());
@@ -240,6 +854,71 @@ static int searchBundledPackages() {
         if (description != info.end() && !description->second.empty()) std::wcout << L" - " << asciiWide(description->second);
         std::wcout << L"\n";
     }
+    return 0;
+}
+
+static int showPackageDocumentation(const std::wstring& requestedName) {
+    if (requestedName.empty()) {
+        std::wcout << L"Yerel paket belgeleri icin: pts doc <paket>\n";
+        return searchBundledPackages();
+    }
+    if (!validPackageName(requestedName))
+        throw std::runtime_error("Gecersiz paket adi.");
+    fs::path directory = installedPackagesRoot() / requestedName;
+    if (!fs::is_directory(directory))
+        directory = bundledPackagesRoot() / requestedName;
+    if (!fs::is_directory(directory))
+        throw std::runtime_error("Paket bulunamadi: " + std::string(requestedName.begin(), requestedName.end()));
+
+    const auto info = readPackageInfo(directory);
+    const auto field = [&](const char* key) -> std::string {
+        const auto found = info.find(key);
+        return found == info.end() ? std::string{} : found->second;
+    };
+    std::wcout << L"Paket: " << requestedName << L"\n";
+    if (!field("version").empty()) std::cout << "Surum: " << field("version") << "\n";
+    if (!field("description").empty()) std::cout << "Aciklama: " << field("description") << "\n";
+    const std::string entryName = packageEntryName(info, requestedName);
+    std::cout << "Giris: " << entryName << "\n\n";
+    std::cout << "Bildirimler (kaynakta bulunan sinif/fonksiyon imzalari):\n";
+
+    std::vector<fs::path> sourceFiles;
+    std::error_code iterationError;
+    for (fs::recursive_directory_iterator it(directory, iterationError), end;
+         !iterationError && it != end; it.increment(iterationError)) {
+        if (it->is_regular_file(iterationError) && it->path().extension() == L".pts")
+            sourceFiles.push_back(it->path());
+    }
+    if (iterationError)
+        throw std::runtime_error("Paket kaynaklari okunamadi: " + iterationError.message());
+    std::sort(sourceFiles.begin(), sourceFiles.end());
+
+    std::size_t declarationCount = 0;
+    fs::path lastDocumentedSource;
+    for (const fs::path& sourcePath : sourceFiles) {
+        std::ifstream input(sourcePath, std::ios::binary);
+        if (!input) throw std::runtime_error("Paket kaynak dosyasi acilamadi: " + sourcePath.string());
+        std::string line;
+        while (std::getline(input, line)) {
+            std::size_t first = 0;
+            while (first < line.size() && std::isspace(static_cast<unsigned char>(line[first]))) ++first;
+            const std::string_view declaration(line.data() + first, line.size() - first);
+            if (declaration.starts_with("fn ") || declaration.starts_with("class ") ||
+                declaration.starts_with("struct ") || declaration.starts_with("action ") ||
+                declaration.starts_with("process ")) {
+                if (lastDocumentedSource != sourcePath) {
+                    std::cout << sourcePath.filename().string() << ":\n";
+                    lastDocumentedSource = sourcePath;
+                }
+                std::cout << "  " << declaration << "\n";
+                ++declarationCount;
+            }
+        }
+        if (!input.eof()) throw std::runtime_error("Paket kaynak dosyasi okunamadi: " + sourcePath.string());
+    }
+    if (declarationCount == 0)
+        std::cout << "Kaynakta imza bulunamadi; giris dosyasini inceleyin.\n";
+    std::cout << "\nTam kaynak: " << directory.string() << "\n";
     return 0;
 }
 
@@ -257,6 +936,55 @@ static int uninstallPackage(const std::wstring& name) {
     return 0;
 }
 
+static int uninstallAllPackages() {
+    const fs::path dataRoot = prcyterasDataRoot();
+    const fs::path root = installedPackagesRoot();
+    if (dataRoot.empty() || root.empty())
+        throw std::runtime_error("Paket dizini icin LOCALAPPDATA bulunamadi.");
+    std::error_code error;
+    if (!fs::exists(root, error)) {
+        if (error) throw std::runtime_error("Paket dizini denetlenemedi: " + error.message());
+        std::wcout << L"Kurulu paket yok.\n";
+        return 0;
+    }
+    const fs::path canonicalDataRoot = fs::weakly_canonical(dataRoot, error);
+    if (error) throw std::runtime_error("PRCYTERAS veri dizini dogrulanamadi: " + error.message());
+    const fs::path canonicalPackagesRoot = fs::weakly_canonical(root, error);
+    if (error || canonicalPackagesRoot.parent_path() != canonicalDataRoot ||
+        canonicalPackagesRoot.filename() != L"packages")
+        throw std::runtime_error("Guvenlik nedeniyle paket yolu beklenen LOCALAPPDATA\\PRCYTERAS\\packages konumuyla eslesmiyor.");
+
+    std::vector<fs::path> packages;
+    for (const auto& entry : fs::directory_iterator(canonicalPackagesRoot)) {
+        const fs::file_status status = entry.symlink_status(error);
+        if (error) throw std::runtime_error("Paket girdisi denetlenemedi: " + error.message());
+        if (fs::is_directory(status) || fs::is_symlink(status)) packages.push_back(entry.path());
+    }
+    std::sort(packages.begin(), packages.end());
+    if (packages.empty()) {
+        std::wcout << L"Kurulu paket yok.\n";
+        return 0;
+    }
+
+    std::size_t removed = 0;
+    std::vector<std::pair<fs::path, std::string>> failures;
+    for (const fs::path& package : packages) {
+        error.clear();
+        fs::remove_all(package, error);
+        if (error) {
+            failures.emplace_back(package.filename(), error.message());
+            std::wcerr << L"Kaldirilamadi: " << package.filename().wstring() << L"\n";
+            continue;
+        }
+        ++removed;
+        std::wcout << L"Kaldirildi: " << package.filename().wstring() << L"\n";
+    }
+    std::wcout << L"Sonuc: " << removed << L"/" << packages.size() << L" kurulu paket kaldirildi.\n";
+    for (const auto& failure : failures)
+        std::cerr << "HATA " << failure.first.string() << ": " << failure.second << "\n";
+    return failures.empty() ? 0 : 1;
+}
+
 static fs::path packageModuleEntry(const fs::path& root, const std::string& module) {
     if (root.empty() || module.empty()) return {};
     fs::path relative;
@@ -264,7 +992,7 @@ static fs::path packageModuleEntry(const fs::path& root, const std::string& modu
     while (start < module.size()) {
         const std::size_t dot = module.find('.', start);
         relative /= asciiWide(module.substr(start, dot == std::string::npos ? std::string::npos : dot - start));
-        if (dot == std::string::npos) break;
+        if(dot==std::string::npos)break;
         start = dot + 1;
     }
     const fs::path directory = root / relative;
@@ -283,7 +1011,7 @@ static fs::path installedPackageModule(const std::string& module) {
 
 enum class Kind {
     End, Newline, Indent, Dedent, Identifier, Number, String,
-    LParen, RParen, LBracket, RBracket, Comma, Colon, Dot, Semicolon,
+    LParen, RParen, LBracket, RBracket, Comma, Colon, Dot, Range, Semicolon,
     Plus, Minus, Star, Slash, Percent,
     Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign,
     BitAndAssign, BitOrAssign, BitXorAssign, ShiftLeftAssign, ShiftRightAssign,
@@ -295,6 +1023,7 @@ struct Token {
     Kind kind;
     std::string text;
     int line;
+    bool interpolated = false;
 };
 
 class CompileError : public std::runtime_error {
@@ -367,7 +1096,7 @@ class Lexer {
     void skipLineComment() {
         while (peek() != '\n' && peek() != '\0') take();
     }
-    void scanString(int atLine) {
+    void scanString(int atLine, bool interpolated = false) {
         take();
         std::string value;
         while (peek() != '"' && peek() != '\0') {
@@ -389,7 +1118,7 @@ class Lexer {
         }
         if (peek() != '"') throw CompileError(lineMessage(atLine, "Metin tirnakla kapatilmamis."));
         take();
-        add(Kind::String, std::move(value), atLine);
+        tokens.push_back(Token{Kind::String, std::move(value), atLine, interpolated});
     }
     bool two(char first, char second) const { return peek() == first && peek(1) == second; }
 public:
@@ -423,6 +1152,7 @@ public:
             if (peek() == ' ' || peek() == '\t') { take(); continue; }
             if (peek() == '#' || two('/', '/')) { skipLineComment(); continue; }
             if (peek() == '"') { scanString(atLine); continue; }
+            if (peek() == 'f' && peek(1) == '"') { take(); scanString(atLine, true); continue; }
             if (identStart(c)) {
                 size_t start = pos;
                 while (identPart(static_cast<unsigned char>(peek()))) take();
@@ -452,7 +1182,11 @@ public:
                 case ']': take(); add(Kind::RBracket, {}, atLine); break;
                 case ',': take(); add(Kind::Comma, {}, atLine); break;
                 case ':': take(); add(Kind::Colon, {}, atLine); break;
-                case '.': take(); add(Kind::Dot, {}, atLine); break;
+                case '.':
+                    take();
+                    if (peek() == '.') { take(); add(Kind::Range, {}, atLine); }
+                    else add(Kind::Dot, {}, atLine);
+                    break;
                 case ';': take(); add(Kind::Semicolon, {}, atLine); break;
                 case '+': singleOrDouble('=', Kind::PlusAssign, Kind::Plus); break;
                 case '-':
@@ -500,6 +1234,99 @@ public:
         return tokens;
     }
 };
+
+static constexpr const char* maliciousCodeDiagnostic =
+    "PRCYTERAS hatasi: bu dosyada zararli kodlar tespit edildi bu yuzden derleme yarida birakilmistir "
+    "dosyanin kodlari degistirilene kadar bu derlenemeyecektir bir hata oldugunu dusunuyorsaniz "
+    "e posta ile iletisime gecin:PRCYTERAS@proton.me";
+
+class MaliciousCodeError : public std::runtime_error {
+public:
+    MaliciousCodeError() : std::runtime_error(maliciousCodeDiagnostic) {}
+};
+
+static std::string lowerAscii(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return text;
+}
+
+static bool containsAny(const std::string& value, std::initializer_list<std::string_view> needles) {
+    return std::any_of(needles.begin(), needles.end(), [&value](std::string_view needle) {
+        return value.find(needle) != std::string::npos;
+    });
+}
+
+static void scanForMaliciousCode(const std::vector<Token>& tokens) {
+    std::unordered_set<std::string> processNamespaces{"system", "sistem", "process", "shell", "command", "os"};
+    for(std::size_t i=0;i+3<tokens.size();++i) {
+        if(tokens[i].kind!=Kind::Identifier||lowerAscii(tokens[i].text)!="import"||
+           tokens[i+1].kind!=Kind::Identifier||tokens[i+2].kind!=Kind::Identifier||
+           lowerAscii(tokens[i+2].text)!="as"||tokens[i+3].kind!=Kind::Identifier)
+            continue;
+        const std::string imported=lowerAscii(tokens[i+1].text);
+        if(imported=="system"||imported=="sistem"||imported=="process"||imported=="shell"||
+           imported=="command"||imported=="os")
+            processNamespaces.insert(lowerAscii(tokens[i+3].text));
+    }
+    std::vector<std::string> commandValues;
+    const auto collectStringArguments=[&](std::size_t openParen) {
+        std::size_t depth=0;
+        std::string arguments;
+        for(std::size_t j=openParen;j<tokens.size();++j) {
+            if(tokens[j].kind==Kind::LParen)++depth;
+            else if(tokens[j].kind==Kind::RParen) {
+                if(depth==0)break;
+                if(--depth==0)break;
+            } else if(tokens[j].kind==Kind::String) {
+                arguments+=lowerAscii(tokens[j].text);
+                arguments.push_back(' ');
+            }
+        }
+        if(!arguments.empty())commandValues.push_back(std::move(arguments));
+    };
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i].kind != Kind::Identifier) continue;
+
+        const std::string name = lowerAscii(tokens[i].text);
+        const bool directExecution =
+            name=="exec"||name=="execute"||name=="eval"||name=="runcommand"||name=="run_command";
+        const bool processNamespace = processNamespaces.contains(name);
+        if (directExecution && i + 1 < tokens.size() && tokens[i + 1].kind == Kind::LParen) {
+            collectStringArguments(i+1);
+            continue;
+        }
+        if (processNamespace && i + 3 < tokens.size() &&
+            tokens[i + 1].kind == Kind::Dot && tokens[i + 2].kind == Kind::Identifier &&
+            tokens[i + 3].kind == Kind::LParen) {
+            const std::string operation = lowerAscii(tokens[i + 2].text);
+            if (operation=="exec"||operation=="execute"||operation=="run"||
+                operation=="start"||operation=="spawn"||operation=="command")
+                collectStringArguments(i+3);
+        }
+    }
+    for (const std::string& value : commandValues) {
+        const bool encodedPowerShell =
+            containsAny(value, {"powershell", "pwsh"}) &&
+            containsAny(value, {"-encodedcommand", "-enc ", "-e "});
+        const bool hiddenBypassPowerShell =
+            containsAny(value, {"powershell", "pwsh"}) &&
+            containsAny(value, {"-windowstyle hidden", "-w hidden"}) &&
+            containsAny(value, {"-executionpolicy bypass", "-ep bypass"});
+        const bool remoteLoader =
+            containsAny(value, {"http://", "https://"}) &&
+            containsAny(value, {"downloadstring", "downloadfile", "invoke-webrequest", "webclient"}) &&
+            containsAny(value, {"invoke-expression", "iex ", "iex(", "start-process"});
+        const bool destructiveCommand = containsAny(value, {
+            "format c:", "format d:", "vssadmin delete shadows", "cipher /w",
+            "rm -rf /", "remove-item -recurse c:\\", "remove-item -recurse $env:systemdrive",
+            "del /f /s /q c:\\"
+        });
+        if (encodedPowerShell || hiddenBypassPowerShell || remoteLoader || destructiveCommand)
+            throw MaliciousCodeError();
+    }
+}
 
 static std::string cppIdentifier(const std::string& text) {
     std::string out;
@@ -628,6 +1455,10 @@ struct NativeExpr {
     NativeFunctionSignature functionSignature;
     bool hasFunctionSignature = false;
     std::string baseName;
+    std::string collectionElementType;
+    bool ownerIsListValueSlot = false;
+    bool nativeInt64StorageCreated = false;
+    int sourceLine = 0;
 };
 
 struct NativeStructFieldDefinition {
@@ -736,31 +1567,54 @@ class NativeIRParser {
             std::string breakLabel;
             std::string continueLabel;
             std::string metadata;
+            std::string iteratorHandle;
+        };
+        struct ExceptionTarget {
+            std::string catchLabel;
+            std::string errorSlot;
+            std::size_t loopDepth = 0;
         };
         std::ostringstream body;
         std::ostringstream allocas;
+        std::ostringstream entryInitializers;
         int temporary = 0;
         int label = 0;
         int local = 0;
         bool terminated = false;
         bool directNative = false;
+        int sourceLine = 1;
+        std::function<std::string(int)> debugLocation;
         NativeType returnType = NativeType::Dynamic;
         int returnBits = 64;
         bool returnUnsigned = false;
         std::string env = "%env";
         std::vector<LoopTarget> loops;
+        std::vector<ExceptionTarget> exceptionTargets;
         std::vector<std::string> pinnedBoxSlots;
         std::unordered_map<std::string, LocalValue> locals;
         std::unordered_set<std::string> dynamicLocals;
+        std::unordered_map<std::string, std::string> iterValueSlots;
+        std::unordered_map<std::string, std::string> iterNativeIntSlots;
+        std::unordered_map<std::string, std::string> iterNativeIntEnvCacheSlots;
+        std::unordered_map<std::string, std::string> listValueSlots;
+        std::unordered_map<std::string, std::string> listElementTypes;
+        std::unordered_set<std::string> releaseInt64StorageProofLocals;
+        std::unordered_set<std::string> releaseZeroStartIntLocals;
         std::unordered_set<std::string> constBindings;
         std::unordered_map<std::string, std::string> staticObjectTypes;
         std::unordered_map<std::string, std::string> nativeObjectDataLocals;
+        std::string nativeMethodSelfData;
         std::unordered_map<std::string, std::shared_ptr<NativeStructInstance>> nativeStructLocals;
         std::unordered_map<std::string, NativeFixedArray> fixedArrays;
+        std::unordered_set<std::string> releaseBoundsSafeArrayIndices;
         std::string temp() { return "%v" + std::to_string(temporary++); }
         std::string newLabel(const char* prefix) { return std::string(prefix) + std::to_string(label++); }
         bool isConstLocal(const std::string& name) const { return constBindings.contains(name); }
-        void line(const std::string& text) { body << "  " << text << '\n'; }
+        void line(const std::string& text) {
+            body << "  " << text;
+            if (debugLocation) body << ", !dbg " << debugLocation(sourceLine);
+            body << '\n';
+        }
         void start(const std::string& name) { body << name << ":\n"; terminated = false; }
         void branch(const std::string& name) {
             if (terminated) return;
@@ -795,12 +1649,13 @@ class NativeIRParser {
         std::string bodyWithAllocas() const {
             std::string text = body.str();
             const size_t firstLine = text.find('\n');
-            if (firstLine != std::string::npos) text.insert(firstLine + 1, allocas.str());
+            if (firstLine != std::string::npos) text.insert(firstLine + 1, allocas.str()+entryInitializers.str());
             return text;
         }
     };
     std::vector<Token> tokens;
     fs::path sourcePath;
+    fs::path primarySourcePath;
     size_t pos = 0;
     std::ostringstream strings;
     std::ostringstream functionsIR;
@@ -814,8 +1669,11 @@ class NativeIRParser {
     std::unordered_map<std::string, NativeFunctionSignature> functionSignatures;
     std::unordered_set<std::string> globalNames;
     std::unordered_set<std::string> globalConstNames;
+    std::unordered_set<std::string> emittedNameWarnings;
     // Primitive signatures use a native LLVM ABI at statically-resolved call sites.
     std::unordered_map<std::string, DirectNativeFunction> directNativeFunctions;
+    // Statically resolved methods bypass the runtime method-name dispatcher.
+    std::unordered_map<std::string, DirectNativeFunction> directMethodSymbols;
     std::unordered_map<std::string, bool> functionNeedsEnvironment;
     std::unordered_map<std::string, NativeExpr> configuredScalars;
     std::vector<std::pair<std::string, std::string>> functionRegistrationCandidates;
@@ -835,9 +1693,32 @@ class NativeIRParser {
     FunctionContext initFunction;
     bool releaseOverflowUndefined = false;
     bool releaseOptimizations = false;
+    bool supportsReleaseRangeFusion = false;
+    struct ReleaseIntListAppendPlan {
+        std::string indexName;
+        std::string listName;
+        std::int64_t limit = 0;
+        std::string indexSlot;
+        std::string listSlot;
+        bool guaranteedFastBuffer = false;
+    };
+    struct ActiveReleaseIntListAppend {
+        std::string listName;
+        std::string cursorSlot;
+        bool guaranteedFastBuffer = false;
+    };
+    std::optional<ActiveReleaseIntListAppend> activeReleaseIntListAppend;
     unsigned nextLoopMetadataId = 0;
     int stringIndex = 0;
     int functionIndex = 0;
+    bool debugInfoEnabled = false;
+    bool testMode = false;
+    int nextDebugMetadataId = 100000;
+    int debugCompileUnitId = -1;
+    int primaryDebugFileId = -1;
+    std::ostringstream debugMetadata;
+    std::unordered_map<std::string, int> debugFileIds;
+    std::unordered_map<std::string, int> debugLocationIds;
     std::string mainSymbol;
     bool mainNeedsEnvironment = true;
     std::string errorMessage;
@@ -940,13 +1821,81 @@ class NativeIRParser {
         return "getelementptr inbounds ([" + std::to_string(text.size() + 1) + " x i8], [" +
                std::to_string(text.size() + 1) + " x i8]* " + label + ", i64 0, i64 0)";
     }
+    static std::string llvmMetadataString(const std::string& text) {
+        std::ostringstream result;
+        result << '"';
+        static constexpr char hex[] = "0123456789ABCDEF";
+        for (unsigned char ch : text) {
+            if (ch >= 0x20 && ch <= 0x7e && ch != '"' && ch != '\\') result << static_cast<char>(ch);
+            else result << '\\' << hex[ch >> 4] << hex[ch & 0x0f];
+        }
+        result << '"';
+        return result.str();
+    }
+    int debugFile(const fs::path& path) {
+        const fs::path absolute = fs::absolute(path).lexically_normal();
+        const std::string key = absolute.generic_string();
+        if (const auto found = debugFileIds.find(key); found != debugFileIds.end())
+            return found->second;
+        const int id = nextDebugMetadataId++;
+        debugFileIds.emplace(key, id);
+        debugMetadata << '!' << id << " = !DIFile(filename: "
+                      << llvmMetadataString(absolute.filename().generic_string())
+                      << ", directory: " << llvmMetadataString(absolute.parent_path().generic_string())
+                      << ")\n";
+        return id;
+    }
+    std::string debugSubprogram(const std::string& name, const fs::path& filePath, int line) {
+        if (!debugInfoEnabled) return {};
+        const int file = debugFile(filePath);
+        const int signature = nextDebugMetadataId++;
+        const int signatureTypes = nextDebugMetadataId++;
+        const int scope = nextDebugMetadataId++;
+        debugMetadata << '!' << signature << " = !DISubroutineType(types: !" << signatureTypes << ")\n"
+                      << '!' << signatureTypes << " = !{null}\n"
+                      << '!' << scope << " = distinct !DISubprogram(name: "
+                      << llvmMetadataString(name) << ", scope: !" << file << ", file: !" << file
+                      << ", line: " << line << ", type: !" << signature
+                      << ", scopeLine: " << line
+                      << ", spFlags: DISPFlagDefinition, unit: !" << debugCompileUnitId << ")\n";
+        return "!" + std::to_string(scope);
+    }
+    std::string debugLocation(const std::string& scope, int line) {
+        if (!debugInfoEnabled || scope.empty()) return {};
+        const std::string key = scope + ":" + std::to_string(std::max(1, line));
+        if (const auto found = debugLocationIds.find(key); found != debugLocationIds.end())
+            return "!" + std::to_string(found->second);
+        const int id = nextDebugMetadataId++;
+        debugLocationIds.emplace(key, id);
+        debugMetadata << '!' << id << " = !DILocation(line: " << std::max(1, line)
+                      << ", column: 1, scope: " << scope << ")\n";
+        return "!" + std::to_string(id);
+    }
     std::string call(const std::string& function, const std::string& args) {
         std::string result = current->temp();
         current->line(result + " = call i8* @" + function + "(" + args + ")");
+        emitPendingExceptionCheck();
         return result;
     }
     void callVoid(const std::string& function, const std::string& args) {
         current->line("call void @" + function + "(" + args + ")");
+        emitPendingExceptionCheck();
+    }
+    void emitPendingExceptionCheck() {
+        if(current->exceptionTargets.empty())return;
+        const auto target=current->exceptionTargets.back();
+        const std::string pending=current->temp();
+        current->line(pending+" = call i1 @pts_exception_pending()");
+        const std::string propagate=current->newLabel("exception_propagate_");
+        const std::string resume=current->newLabel("exception_resume_");
+        current->line("br i1 "+pending+", label %"+propagate+", label %"+resume);
+        current->terminated=true;
+        current->start(propagate);
+        const std::string error=current->temp();
+        current->line(error+" = call i8* @pts_exception_take()");
+        current->line("store i8* "+error+", i8** "+target.errorSlot);
+        current->branch(target.catchLabel);
+        current->start(resume);
     }
     std::string cstrArg(const std::string& text) { return "i8* " + llvmString(text); }
     std::string intValue(std::int64_t value) { return call("pts_int", "i64 " + std::to_string(value)); }
@@ -1015,7 +1964,27 @@ class NativeIRParser {
         current->line(result + " = call " + resultType + " @" + function + "(" + args + ")");
         return result;
     }
-    NativeExpr materialize(NativeExpr expr) {
+    static int editDistanceAtMostTwo(const std::string& left,const std::string& right) {
+        if(left.size()>right.size()+2||right.size()>left.size()+2)return 3;
+        std::array<int,128> previous{},currentRow{};
+        if(right.size()>=previous.size())return 3;
+        for(std::size_t j=0;j<=right.size();++j)previous[j]=static_cast<int>(j);
+        for(std::size_t i=1;i<=left.size();++i) {
+            currentRow[0]=static_cast<int>(i);
+            int rowMinimum=currentRow[0];
+            for(std::size_t j=1;j<=right.size();++j) {
+                currentRow[j]=std::min({previous[j]+1,currentRow[j-1]+1,
+                    previous[j-1]+(left[i-1]==right[j-1]?0:1)});
+                rowMinimum=std::min(rowMinimum,currentRow[j]);
+            }
+            if(rowMinimum>2)return 3;
+            previous=currentRow;
+        }
+        return previous[right.size()];
+    }
+    NativeExpr materialize(NativeExpr expr, bool preserveReleaseListProof = false) {
+        if(expr.kind==NativeExpr::Kind::Variable&&!preserveReleaseListProof)
+            current->releaseInt64StorageProofLocals.erase(expr.name);
         if (expr.kind == NativeExpr::Kind::StructValue ||
             (expr.kind == NativeExpr::Kind::Variable && expr.structInstance)) return expr;
         if (expr.kind == NativeExpr::Kind::Variable) {
@@ -1033,7 +2002,16 @@ class NativeIRParser {
                 }
                 return result;
             }
-            if(!current->dynamicLocals.contains(expr.name)&&!globalNames.contains(expr.name)) {
+            if (const auto iterIntSlot = current->iterNativeIntSlots.find(expr.name); iterIntSlot != current->iterNativeIntSlots.end()) {
+                const std::string value = current->temp();
+                current->line(value + " = load i64, i64* " + iterIntSlot->second);
+                return NativeExpr{NativeExpr::Kind::Value, value, {}, {}, NativeType::Int, 64, false};
+            }
+            if (const auto iterSlot = current->iterValueSlots.find(expr.name); iterSlot != current->iterValueSlots.end()) {
+                const std::string value = current->temp();
+                current->line(value + " = load i8*, i8** " + iterSlot->second);
+                return NativeExpr{NativeExpr::Kind::Value, value, {}, {}};
+            }            if(!current->dynamicLocals.contains(expr.name)&&!globalNames.contains(expr.name)) {
                 std::string functionName=expr.name;
                 if(const auto alias=aliases.find(functionName);alias!=aliases.end())functionName=alias->second;
                 if(!modulePrefix.empty()&&functionName.find('.')==std::string::npos)functionName=modulePrefix+"."+functionName;
@@ -1047,7 +2025,27 @@ class NativeIRParser {
                     return result;
                 }
             }
-            NativeExpr value{NativeExpr::Kind::Value, call("pts_env_get", "i8* " + current->env + ", " + cstrArg(expr.name)), {}, {}};value.staticClass=expr.staticClass;return value;
+            if(!expr.name.empty()&&expr.name.size()>=4) {
+                std::string nearest;
+                int distance=3;
+                const auto consider=[&](const std::string& candidate) {
+                    if(candidate==expr.name||candidate.size()<4)return;
+                    const int candidateDistance=editDistanceAtMostTwo(expr.name,candidate);
+                    if(candidateDistance<distance){distance=candidateDistance;nearest=candidate;}
+                };
+                for(const auto& [candidate,value]:current->locals){(void)value;consider(candidate);}
+                for(const std::string& candidate:current->dynamicLocals)consider(candidate);
+                for(const std::string& candidate:globalNames)consider(candidate);
+                if(distance>0&&distance<=2) {
+                    const std::string warningKey=sourcePath.string()+"\n"+
+                        std::to_string(expr.sourceLine)+"\n"+expr.name;
+                    if(emittedNameWarnings.insert(warningKey).second)
+                        std::cerr<<"PRCYTERAS uyari: "<<sourcePath.string()<<":"<<expr.sourceLine
+                            <<": '"<<expr.name<<"' tanimsiz degiskeni '"<<nearest
+                            <<"' adina benziyor; dinamik arama yine de kullanilacak.\n";
+                }
+            }
+            NativeExpr value{NativeExpr::Kind::Value, call("pts_env_get", "i8* " + current->env + ", " + cstrArg(expr.name)), {}, {}};value.staticClass=expr.staticClass;if(const auto listType=current->listElementTypes.find(expr.name);listType!=current->listElementTypes.end())value.collectionElementType=listType->second;return value;
         }
         if(expr.kind==NativeExpr::Kind::Qualified) {
             const auto function=directFunctionSymbols.find(expr.name);
@@ -1089,8 +2087,8 @@ class NativeIRParser {
             return NativeExpr{NativeExpr::Kind::Value, call("pts_index_get", "i8* " + expr.owner + ", i8* " + expr.name), {}, {}};
         return expr;
     }
-    std::string valueOf(NativeExpr expr) {
-        expr = materialize(std::move(expr));
+    std::string valueOf(NativeExpr expr, bool preserveReleaseListProof = false) {
+        expr = materialize(std::move(expr),preserveReleaseListProof);
         if (expr.kind != NativeExpr::Kind::Value) throw CompileError(lineMessage(token().line, "Bu ad bir deger olarak kullanilamiyor."));
         if (expr.type == NativeType::Int) {
             std::string value = expr.value;
@@ -1285,7 +2283,8 @@ class NativeIRParser {
     std::string arguments(const std::vector<NativeExpr>& expressions) {
         if (expressions.empty()) return "i8** null";
         std::string array = current->temp();
-        current->line(array + " = alloca [" + std::to_string(expressions.size()) + " x i8*]");
+        //ben yaptım codex: keep per-call-site argument storage in the entry block; loop-local alloca grows the stack on every iteration.
+        current->allocas << "  " << array << " = alloca [" << expressions.size() << " x i8*]\n";
         for (size_t i = 0; i < expressions.size(); ++i) {
             NativeExpr copy = expressions[i];
             std::string value = valueOf(copy);
@@ -1326,6 +2325,7 @@ class NativeIRParser {
             current->line(result + " = call " + std::string(releaseOptimizations ? "fastcc " : "") +
                 llvmType(signature.resultType, signature.resultBits) + " @" +
                 signature.symbol + "(" + callArguments + ")");
+            emitPendingExceptionCheck();
             return NativeExpr{NativeExpr::Kind::Value, result, {}, {}, signature.resultType,
                 signature.resultBits, signature.resultUnsigned};
         }
@@ -1522,10 +2522,16 @@ class NativeIRParser {
         const auto directFunction = directFunctionSymbols.find(functionName);
         if (directFunction != directFunctionSymbols.end()) {
             const auto needsEnv = functionNeedsEnvironment.find(functionName);
+            if(needsEnv==functionNeedsEnvironment.end()||needsEnv->second) {
+                current->releaseInt64StorageProofLocals.clear();
+                current->releaseZeroStartIntLocals.clear();
+            }
             const std::string parent = needsEnv != functionNeedsEnvironment.end() && !needsEnv->second ? "null" : current->env;
             return NativeExpr{NativeExpr::Kind::Value,
                 call(directFunction->second, "i8* " + parent + ", " + packed + ", " + count), {}, {}};
         }
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
         const std::string dispatcher = functionName.find('.') == std::string::npos ? "pts_call_global" : "pts_call_namespace";
         dynamicFunctionCalls.insert(functionName);
         return NativeExpr{NativeExpr::Kind::Value,
@@ -1533,6 +2539,8 @@ class NativeIRParser {
     }
     NativeExpr invokeFunctionPointer(const std::string& name,const LocalValue& local,
         const std::vector<NativeExpr>& args,int line) {
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
         if(local.hasFunctionSignature)
             validateFunctionArguments(args,local.functionSignature,line,name);
         const std::string pointer=current->temp();
@@ -1576,10 +2584,94 @@ class NativeIRParser {
         }
         if (callee.kind == NativeExpr::Kind::ClassType) { NativeExpr instance{NativeExpr::Kind::Value,
             call("pts_make", cstrArg(callee.name) + ", " + arguments(args) + ", i32 " + std::to_string(args.size())), {}, {}};instance.staticClass=callee.name;return instance; }
-        if (callee.kind == NativeExpr::Kind::ListType) return callNamed(callee.value, args);
+if (callee.kind == NativeExpr::Kind::ListType) {
+            NativeExpr result;
+            if(callee.value=="List"&&canonicalWord(callee.collectionElementType)=="int"&&args.empty())
+                result=NativeExpr{NativeExpr::Kind::Value,call("pts_list_new_i64","i1 false"),{},{}};
+            else result=callNamed(callee.value,args);
+            result.collectionElementType=callee.collectionElementType;
+    result.nativeInt64StorageCreated=callee.value=="List"&&
+        canonicalWord(callee.collectionElementType)=="int"&&args.empty();
+            return result;
+        }
         if (callee.kind == NativeExpr::Kind::Qualified) return callNamed(callee.name, args);
-        if (callee.kind == NativeExpr::Kind::Member) return NativeExpr{NativeExpr::Kind::Value,
-            call("pts_call_method", "i8* " + callee.owner + ", " + cstrArg(callee.name) + ", " + arguments(args) + ", i32 " + std::to_string(args.size())), {}, {}};
+        if (callee.kind == NativeExpr::Kind::Member) {
+            const bool typedListSize=(callee.name=="size"||callee.name=="boyut")&&
+                canonicalWord(callee.collectionElementType)=="int"&&args.empty()&&callee.ownerIsListValueSlot;
+            if(typedListSize) {
+                const std::string size=scalarCall("i64","pts_list_size_i64_slot","i8* "+callee.owner);
+                return NativeExpr{NativeExpr::Kind::Value,size,{}, {},NativeType::Int,64,false};
+            }
+            const bool typedListAdd=(callee.name=="add"||callee.name=="ekle")&&
+                valueType(callee.collectionElementType)==NativeType::Int&&args.size()==1;
+            if(typedListAdd) {
+                NativeExpr element=materialize(args[0]);
+                if(element.type==NativeType::Int&&!element.isUnsigned) {
+                    const std::string value=convertValue(std::move(element),NativeType::Int,64,false);
+                    if(activeReleaseIntListAppend&&callee.ownerIsListValueSlot&&
+                        callee.baseName==activeReleaseIntListAppend->listName) {
+                        const std::string cursor=current->temp();
+                        current->line(cursor+" = load i64*, i64** "+activeReleaseIntListAppend->cursorSlot);
+                        if(activeReleaseIntListAppend->guaranteedFastBuffer) {
+                            current->line("store i64 "+value+", i64* "+cursor);
+                            const std::string next=current->temp();
+                            current->line(next+" = getelementptr inbounds i64, i64* "+cursor+", i64 1");
+                            current->line("store i64* "+next+", i64** "+activeReleaseIntListAppend->cursorSlot);
+                            return NativeExpr{NativeExpr::Kind::Value,"null",{},{ }};
+                        }
+                        const std::string hasBuffer=current->temp();
+                        current->line(hasBuffer+" = icmp ne i64* "+cursor+", null");
+                        const std::string fast=current->newLabel("list_append_fast_");
+                        const std::string slow=current->newLabel("list_append_slow_");
+                        const std::string done=current->newLabel("list_append_done_");
+                        current->line("br i1 "+hasBuffer+", label %"+fast+", label %"+slow);
+                        current->terminated=true;
+                        current->start(fast);
+                        current->line("store i64 "+value+", i64* "+cursor);
+                        const std::string next=current->temp();
+                        current->line(next+" = getelementptr i64, i64* "+cursor+", i64 1");
+                        current->line("store i64* "+next+", i64** "+activeReleaseIntListAppend->cursorSlot);
+                        current->branch(done);
+                        current->start(slow);
+                        callVoid("pts_list_add_i64_slot","i8* "+callee.owner+", i64 "+value);
+                        current->branch(done);
+                        current->start(done);
+                        return NativeExpr{NativeExpr::Kind::Value,"null",{},{}};
+                    }
+                    current->releaseInt64StorageProofLocals.erase(callee.baseName);
+                    callVoid(callee.ownerIsListValueSlot?"pts_list_add_i64_slot":"pts_list_add_i64","i8* "+callee.owner+", i64 "+value);
+                    return NativeExpr{NativeExpr::Kind::Value,"null",{}, {}};
+                }
+            }
+            if(!callee.baseName.empty()&&canonicalWord(callee.name)!="reserve"&&
+               canonicalWord(callee.name)!="kapasite_ayir")
+                current->releaseInt64StorageProofLocals.erase(callee.baseName);
+            const std::string methodKey=callee.staticClass.empty()?std::string{}:
+                callee.staticClass+"."+callee.name;
+            const auto directMethod=directMethodSymbols.find(methodKey);
+            if(directMethod!=directMethodSymbols.end()&&args.size()==directMethod->second.params.size()) {
+                const auto& signature=directMethod->second;
+                std::string callArguments="i8* "+callee.owner;
+                if(signature.needsParentEnvironment) {
+                    const std::string globalEnvironment=current->temp();
+                    current->line(globalEnvironment+" = call i8* @pts_global_env()");
+                    callArguments+=", i8* "+globalEnvironment;
+                }
+                for(std::size_t i=0;i<args.size();++i) {
+                    const auto& parameter=signature.params[i];
+                    callArguments+=", "+llvmType(parameter.type,parameter.bits)+" "+
+                        convertValue(args[i],parameter.type,parameter.bits,parameter.isUnsigned);
+                }
+                const std::string result=current->temp();
+                current->line(result+" = call "+std::string(releaseOptimizations?"fastcc ":"")+ 
+                    llvmType(signature.resultType,signature.resultBits)+" @"+signature.symbol+"("+callArguments+")");
+                emitPendingExceptionCheck();
+                return NativeExpr{NativeExpr::Kind::Value,result,{}, {},signature.resultType,
+                    signature.resultBits,signature.resultUnsigned};
+            }
+            return NativeExpr{NativeExpr::Kind::Value,
+                call("pts_call_method", "i8* " + callee.owner + ", " + cstrArg(callee.name) + ", " + arguments(args) + ", i32 " + std::to_string(args.size())), {}, {}};
+        }
         if (callee.kind == NativeExpr::Kind::Variable) {
             const auto local=current->locals.find(callee.name);
             if(local!=current->locals.end()&&local->second.type==NativeType::Function)
@@ -1641,17 +2733,127 @@ class NativeIRParser {
         }
         return postfixExpr(primaryExpr());
     }
+    NativeExpr stringLiteral(Token literal) {
+        std::string text=std::move(literal.text);
+        std::string plain;
+        std::optional<NativeExpr> result;
+        const auto append=[&](NativeExpr part) {
+            if(!result)result=std::move(part);
+            else result=binaryValue("+",std::move(*result),std::move(part));
+        };
+        const auto validPath=[](const std::string& path) {
+            bool expectStart=true;
+            for(unsigned char ch:path) {
+                if(ch=='.') {
+                    if(expectStart)return false;
+                    expectStart=true;
+                } else if(expectStart) {
+                    if(!(std::isalpha(ch)||ch=='_'||ch>=0x80))return false;
+                    expectStart=false;
+                } else if(!(std::isalnum(ch)||ch=='_'||ch>=0x80))return false;
+            }
+            return !expectStart;
+        };
+        const auto flushPlain=[&]() {
+            if(!plain.empty()) {
+                append(NativeExpr{NativeExpr::Kind::Value,stringValue(plain),{},{}});
+                plain.clear();
+            }
+        };
+        for(std::size_t i=0;i<text.size();) {
+            if(text[i]=='{'&&i+1<text.size()&&text[i+1]=='{') {
+                plain.push_back('{');i+=2;continue;
+            }
+            if(text[i]=='}'&&i+1<text.size()&&text[i+1]=='}') {
+                plain.push_back('}');i+=2;continue;
+            }
+            if(text[i]!='{') { plain.push_back(text[i++]);continue; }
+            const std::size_t end=text.find('}',i+1);
+            if(end==std::string::npos) {
+                if(literal.interpolated)
+                    throw CompileError(lineMessage(literal.line,"f-string icinde kapanmamis '{' var."));
+                plain.push_back(text[i++]);continue;
+            }
+            const std::string path=text.substr(i+1,end-i-1);
+            if(!validPath(path)) {
+                if(literal.interpolated)
+                    throw CompileError(lineMessage(literal.line,"f-string yerlestiricisi basit bir degisken/alan yolu olmali."));
+                plain.append(text,i,end-i+1);i=end+1;continue;
+            }
+            flushPlain();
+            const std::size_t dot=path.find('.');
+            NativeExpr value{NativeExpr::Kind::Variable,{},cppIdentifier(path.substr(0,dot)),{}};
+            value.sourceLine=literal.line;
+            std::size_t segmentStart=dot==std::string::npos?path.size():dot+1;
+            while(segmentStart<path.size()) {
+                const std::size_t nextDot=path.find('.',segmentStart);
+                const std::string member=cppIdentifier(path.substr(segmentStart,
+                    nextDot==std::string::npos?std::string::npos:nextDot-segmentStart));
+                value=NativeExpr{NativeExpr::Kind::Member,{},member,valueOf(std::move(value))};
+                segmentStart=nextDot==std::string::npos?path.size():nextDot+1;
+            }
+            append(NativeExpr{NativeExpr::Kind::Value,
+                call("pts_to_string","i8* "+valueOf(std::move(value))),{},{}});
+            i=end+1;
+        }
+        flushPlain();
+        return result?std::move(*result):NativeExpr{NativeExpr::Kind::Value,stringValue(text),{},{}};
+    }
     NativeExpr primaryExpr() {
         if (is(Kind::Number)) { std::string n=take().text; if(n.find('.')!=std::string::npos)return NativeExpr{NativeExpr::Kind::Value,n,{}, {},NativeType::Float}; return NativeExpr{NativeExpr::Kind::Value,n,{}, {},NativeType::Int}; }
-        if (is(Kind::String)) return NativeExpr{NativeExpr::Kind::Value,stringValue(take().text),{}, {}};
+        if (is(Kind::String)) return stringLiteral(take());
+        if (match(Kind::LBracket)) {
+            std::vector<NativeExpr> items;
+            if(!is(Kind::RBracket))do{items.push_back(expression());}while(match(Kind::Comma));
+            expect(Kind::RBracket,"Liste sabiti ']' ile kapanmali.");
+            for(NativeExpr& item:items)item=materialize(std::move(item));
+            const bool integerList=!items.empty()&&std::all_of(items.begin(),items.end(),[](const NativeExpr& item) {
+                return item.type==NativeType::Int;
+            });
+            const std::string list=call(integerList?"pts_list_new_i64":"pts_list_new","i1 false");
+            if(integerList) {
+                for(NativeExpr& item:items) {
+                    const std::string value=convertValue(std::move(item),NativeType::Int,64,false);
+                    callVoid("pts_list_add_i64","i8* "+list+", i64 "+value);
+                }
+            } else {
+                for(NativeExpr& item:items) {
+                    std::vector<NativeExpr> argument{std::move(item)};
+                    call("pts_call_method","i8* "+list+", "+cstrArg("add")+", "+arguments(argument)+", i32 1");
+                }
+            }
+            NativeExpr result{NativeExpr::Kind::Value,list,{},{}};
+            if(integerList)result.collectionElementType="int";
+            return result;
+        }
         if (word("true")) { take();return NativeExpr{NativeExpr::Kind::Value,"true",{}, {},NativeType::Bool}; }
         if (word("false")) { take();return NativeExpr{NativeExpr::Kind::Value,"false",{}, {},NativeType::Bool}; }
         if (match(Kind::LParen)) { auto e=expression();expect(Kind::RParen,"')' bekleniyordu.");return e; }
         if (!is(Kind::Identifier)) throw CompileError(lineMessage(token().line,"Bir ifade bekleniyordu."));
         Token id=take(); std::string canonical=canonicalWord(id.text); std::string name=cppIdentifier(id.text);
         if (canonical=="new") { Token type=expectName("new sonrasinda tur bekleniyordu.");std::string t=nativeTypeName(type.text);if(t=="List")return NativeExpr{NativeExpr::Kind::ListType,"List",{}, {}};if(t=="FlowList")return NativeExpr{NativeExpr::Kind::ListType,"FlowList",{}, {}};if(!modulePrefix.empty()&&structDefinitions.contains(modulePrefix+"."+t))t=modulePrefix+"."+t;if(!modulePrefix.empty()&&classNames.contains(modulePrefix+"."+t))t=modulePrefix+"."+t;if(structDefinitions.contains(t))return NativeExpr{NativeExpr::Kind::StructType,{},t,{}};return NativeExpr{NativeExpr::Kind::ClassType,{},t,{}}; }
-        if (canonical=="list" && match(Kind::Less)) { while(!is(Kind::Greater)&&!is(Kind::End))take();expect(Kind::Greater,"Generic tur '>' ile bitmeli.");return NativeExpr{NativeExpr::Kind::ListType,"List",{}, {}}; }
-        if (canonical=="self" || canonical=="this") { NativeExpr self{NativeExpr::Kind::Value,call("pts_env_get","i8* "+current->env+", "+cstrArg("self")),{}, {}};self.staticClass=currentClass;return self; }
+if (canonical=="list" && match(Kind::Less)) {
+            std::string elementType;
+            int depth=1;
+            while(!is(Kind::End)&&depth>0) {
+                const Token part=take();
+                if(part.kind==Kind::Less) { ++depth; continue; }
+                if(part.kind==Kind::Greater) { --depth; continue; }
+                if(depth==1&&elementType.empty()&&part.kind==Kind::Identifier)
+                    elementType=nativeTypeName(part.text);
+            }
+            if(depth!=0) throw CompileError(lineMessage(id.line,"Generic tur '>' ile bitmeli."));
+            NativeExpr listType{NativeExpr::Kind::ListType,"List",{}, {}};
+            listType.collectionElementType=elementType;
+            return listType;
+        }
+        if (canonical=="self" || canonical=="this") {
+            NativeExpr self{NativeExpr::Kind::Value,
+                current->directNative&&!currentClass.empty()?"%self":
+                    call("pts_env_get","i8* "+current->env+", "+cstrArg("self")),{}, {}};
+            self.staticClass=currentClass;
+            return self;
+        }
         if (canonical=="flowlist") return NativeExpr{NativeExpr::Kind::ListType,"FlowList",{}, {}};
         auto alias=aliases.find(name);if(alias!=aliases.end())name=alias->second;
         if (name=="Engine"||name=="Engine3D"||name=="Physics3D"||name=="UI"||name=="Color"||name=="File"||name=="Dosya"||name=="Console"||name=="Konsol"||name=="Math"||name=="Matematik"||name=="System"||name=="Sistem"||name=="String"||name=="Metin"||name=="random"||namespaceRoots.contains(name)) return NativeExpr{NativeExpr::Kind::Namespace,{},name,{}};
@@ -1665,7 +2867,7 @@ class NativeIRParser {
            !current->locals.contains(name)&&!current->dynamicLocals.contains(name)&&
            !current->nativeObjectDataLocals.contains(name)&&!current->nativeStructLocals.contains(name))
             return configured->second;
-        NativeExpr variable{NativeExpr::Kind::Variable,{},name,{}};const auto objectType=current->staticObjectTypes.find(name);if(objectType!=current->staticObjectTypes.end())variable.staticClass=objectType->second;const auto nativeObjectData=current->nativeObjectDataLocals.find(name);if(nativeObjectData!=current->nativeObjectDataLocals.end()){variable.nativeData=current->temp();current->line(variable.nativeData+" = load i8*, i8** "+nativeObjectData->second);}const auto nativeStruct=current->nativeStructLocals.find(name);if(nativeStruct!=current->nativeStructLocals.end())variable.structInstance=nativeStruct->second;return variable;
+        NativeExpr variable{NativeExpr::Kind::Variable,{},name,{}};variable.sourceLine=id.line;if(const auto listType=current->listElementTypes.find(name);listType!=current->listElementTypes.end())variable.collectionElementType=listType->second;const auto objectType=current->staticObjectTypes.find(name);if(objectType!=current->staticObjectTypes.end())variable.staticClass=objectType->second;const auto nativeObjectData=current->nativeObjectDataLocals.find(name);if(nativeObjectData!=current->nativeObjectDataLocals.end()){variable.nativeData=current->temp();current->line(variable.nativeData+" = load i8*, i8** "+nativeObjectData->second);}const auto nativeStruct=current->nativeStructLocals.find(name);if(nativeStruct!=current->nativeStructLocals.end())variable.structInstance=nativeStruct->second;return variable;
     }
     NativeExpr postfixExpr(NativeExpr value) {
         while(true) {
@@ -1694,12 +2896,12 @@ class NativeIRParser {
                             throw CompileError(lineMessage(member.line,"Struct alanı bulunamadı: "+m));
                         NativeExpr memberExpr{NativeExpr::Kind::Member,{},m,field->second.slot,
                             field->second.type,field->second.bits,field->second.isUnsigned,-2,structInstance->typeName};
-                        memberExpr.baseName=value.kind==NativeExpr::Kind::Variable?value.name:value.baseName;
+                        memberExpr.baseName=value.kind==NativeExpr::Kind::Variable?value.name:value.baseName;memberExpr.collectionElementType=value.collectionElementType;
                         value=std::move(memberExpr);
                         continue;
                     }
                     std::string owner;NativeExpr memberExpr{NativeExpr::Kind::Member,{},m,{}};memberExpr.staticClass=value.staticClass;
-                    memberExpr.baseName=value.kind==NativeExpr::Kind::Variable?value.name:value.baseName;
+                    memberExpr.baseName=value.kind==NativeExpr::Kind::Variable?value.name:value.baseName;memberExpr.collectionElementType=value.collectionElementType;
                     const auto classFields=classFieldIndices.find(memberExpr.staticClass);
                     if(classFields!=classFieldIndices.end()){
                         const auto field=classFields->second.find(m);
@@ -1716,6 +2918,11 @@ class NativeIRParser {
                             }
                             if(memberExpr.type!=NativeType::Dynamic) {
                                 std::string base=value.nativeData;
+                                if(base.empty()&&current->directNative&&!currentClass.empty()&&value.value=="%self") {
+                                    if(current->nativeMethodSelfData.empty())
+                                        current->nativeMethodSelfData=scalarCall("i8*","pts_native_data","i8* %self");
+                                    base=current->nativeMethodSelfData;
+                                }
                                 if(base.empty()) { owner=valueOf(value);base=scalarCall("i8*","pts_native_data","i8* "+owner); }
                                 const std::string byteAddress=current->temp();
                                 current->line(byteAddress+" = getelementptr inbounds i8, i8* "+base+", i64 "+std::to_string(memberExpr.fieldIndex*8));
@@ -1726,7 +2933,20 @@ class NativeIRParser {
                             }
                         }
                     }
-                    if(memberExpr.fieldIndex!=-3) { if(owner.empty())owner=valueOf(value);memberExpr.owner=owner; }
+                    if(memberExpr.fieldIndex!=-3) {
+                        const bool typedIntListMember=(m=="add"||m=="ekle"||m=="size"||m=="boyut")&&
+                            valueType(value.collectionElementType)==NativeType::Int&&value.kind==NativeExpr::Kind::Variable;
+                        const bool preserveReleaseListProof=value.kind==NativeExpr::Kind::Variable&&
+                            current->releaseInt64StorageProofLocals.contains(value.name)&&
+                            (canonicalWord(m)=="reserve"||canonicalWord(m)=="kapasite_ayir");
+                        const auto listSlot=typedIntListMember?current->listValueSlots.find(value.name):current->listValueSlots.end();
+                        if(listSlot!=current->listValueSlots.end()) {
+                            owner=current->temp();
+                            current->line(owner+" = load i8*, i8** "+listSlot->second);
+                            memberExpr.ownerIsListValueSlot=true;
+                        } else if(owner.empty())owner=valueOf(value,preserveReleaseListProof);
+                        memberExpr.owner=owner;
+                    }
                     value=std::move(memberExpr);
                 }
             } else if(match(Kind::LParen)) {
@@ -1739,7 +2959,9 @@ class NativeIRParser {
                         const int indexLine=token().line;
                         const bool negativeIntegerLiteral=is(Kind::Minus)&&look().kind==Kind::Number&&
                             look(2).kind==Kind::RBracket&&look().text.find('.')==std::string::npos;
-                        NativeExpr indexExpr=materialize(expression());
+                        NativeExpr rawIndex=expression();
+                        const std::string indexName=rawIndex.kind==NativeExpr::Kind::Variable?rawIndex.name:std::string{};
+                        NativeExpr indexExpr=materialize(std::move(rawIndex));
                         expect(Kind::RBracket,"Sabit dizi indisinden sonra ']' bekleniyordu.");
                         if(indexExpr.type!=NativeType::Int&&indexExpr.type!=NativeType::Dynamic)
                             throw CompileError(lineMessage(indexLine,"Sabit dizi indisi tam sayi olmali."));
@@ -1762,8 +2984,10 @@ class NativeIRParser {
                         }
                         if(constantIndexInBounds.has_value()&&!*constantIndexInBounds)
                             throw CompileError(lineMessage(indexLine,"Sabit dizi indis sabiti sinir disinda: "+arrayName));
+                        const std::string boundsProofKey=arrayName+"\n"+indexName;
                         const std::string index=convertValue(std::move(indexExpr),NativeType::Int,64,false);
-                        if(!constantIndexInBounds.has_value())emitFixedArrayBoundsCheck(index,fixed->second.length,indexLine);
+                        if(!constantIndexInBounds.has_value()&&!current->releaseBoundsSafeArrayIndices.contains(boundsProofKey))
+                            emitFixedArrayBoundsCheck(index,fixed->second.length,indexLine);
                         const std::string arrayLLVM="["+std::to_string(fixed->second.length)+" x "+llvmType(fixed->second.elementType,fixed->second.elementBits)+"]";
                         const std::string pointer=current->temp();
                         current->line(pointer+" = getelementptr inbounds "+arrayLLVM+", "+arrayLLVM+"* "+fixed->second.slot+", i64 0, i64 "+index);
@@ -1856,7 +3080,21 @@ class NativeIRParser {
         return knownType&&at+1<tokens.size()&&tokens[at+1].kind==Kind::Identifier;
     }
     std::string envSet(const std::string& env,const std::string& name,const std::string& value) {
+        current->iterValueSlots.erase(name);
         callVoid("pts_env_set","i8* "+env+", "+cstrArg(name)+", i8* "+value);return value;
+    }
+    void cacheListValueSlot(const std::string& name,const std::string& env) {
+        if(current==&initFunction)return;
+        auto found=current->listValueSlots.find(name);
+        std::string slot;
+        if(found==current->listValueSlots.end()) {
+            slot="%local"+std::to_string(current->local++);
+            current->allocas<<"  "<<slot<<" = alloca i8*\n";
+            current->entryInitializers<<"  store i8* null, i8** "<<slot<<"\n";
+            current->listValueSlots.emplace(name,slot);
+        } else slot=found->second;
+        const std::string listValue=call("pts_env_list_value","i8* "+env+", "+cstrArg(name));
+        current->line("store i8* "+listValue+", i8** "+slot);
     }
     std::string functionPointer(const std::string& symbol) { return "bitcast (i8* (i8*, i8**, i32)* @"+symbol+" to i8*)"; }
     std::vector<Parameter> parameterDefinitions() {
@@ -1899,12 +3137,25 @@ class NativeIRParser {
         expect(Kind::RParen,"Fonksiyon parametreleri ')' ile kapanmali.");
         return params;
     }
+    std::string releaseEnvironmentBeforeReturns(const std::string& body) const {
+        std::istringstream input(body);
+        std::ostringstream output;
+        std::string line;
+        while (std::getline(input, line)) {
+            const std::size_t first = line.find_first_not_of(" \t");
+            if (first != std::string::npos && line.compare(first, 4, "ret ") == 0)
+                output << "  call void @pts_env_destroy(i8* %env)\n";
+            output << line << '\n';
+        }
+        return output.str();
+    }
     std::string addFunction(const std::string& name,const std::vector<Parameter>& params,bool method,bool colon=true,
-        NativeType resultType=NativeType::Dynamic,int resultBits=64,bool resultUnsigned=false) {
+        NativeType resultType=NativeType::Dynamic,int resultBits=64,bool resultUnsigned=false,int declarationLine=1) {
         const std::string wrapperSymbol="pts_fn_"+std::to_string(functionIndex++);
         const std::string nativeSymbol="pts_native_fn_"+std::to_string(functionIndex);
-        bool useNativeAbi=!method&&resultType!=NativeType::Dynamic;
+        bool useNativeAbi=method||resultType!=NativeType::Dynamic;
         for(const auto& parameter:params)if(parameter.type==NativeType::Dynamic||parameter.type==NativeType::Function)useNativeAbi=false;
+        const std::string methodKey=method?currentClass+"."+name:std::string{};
         std::string registeredName;
         if (!method) {
             registeredName = modulePrefix.empty() ? name : modulePrefix + "." + name;
@@ -1915,7 +3166,16 @@ class NativeIRParser {
                 DirectNativeFunction{nativeSymbol,params,resultType,resultBits,resultUnsigned,true});
             functionNeedsEnvironment[registeredName] = true;
         }
+        const std::string displayName=method?currentClass+"."+name:registeredName;
+        const std::string nativeDebugScope=debugSubprogram(displayName,sourcePath,declarationLine);
+        const std::string wrapperDebugScope=useNativeAbi
+            ?debugSubprogram(displayName,sourcePath,declarationLine):nativeDebugScope;
         auto* outer=current;FunctionContext fn;current=&fn;fn.start("entry");fn.directNative=useNativeAbi;
+        fn.sourceLine=declarationLine;
+        if(debugInfoEnabled) {
+            const std::string bodyScope=useNativeAbi?nativeDebugScope:wrapperDebugScope;
+            fn.debugLocation=[this,bodyScope](int line){return debugLocation(bodyScope,line);};
+        }
         fn.returnType=resultType;fn.returnBits=resultBits;fn.returnUnsigned=resultUnsigned;
         for(size_t i=0;i<params.size();++i){
             const std::string type=llvmType(params[i].type,params[i].bits);
@@ -1936,13 +3196,14 @@ class NativeIRParser {
                 local.hasFunctionSignature=true;
             }
         }
-        if(method) { auto self=call("pts_env_get","i8* %parent, "+cstrArg("self"));envSet("%env","self",self); }
+        if(method&&!useNativeAbi) { auto self=call("pts_env_get","i8* %parent, "+cstrArg("self"));envSet("%env","self",self); }
         if(name=="main" && !method && modulePrefix.empty())mainSymbol=wrapperSymbol;
         parseBody(colon,[&](){
             if(!current->terminated){
                 current->releasePinnedBoxes();
                 if(useNativeAbi)current->line("ret "+llvmType(resultType,resultBits)+" "+
-                    (resultType==NativeType::Int?"0":resultType==NativeType::Float?"0.0":"false"));
+                    (resultType==NativeType::Int?"0":resultType==NativeType::Float?"0.0":
+                     resultType==NativeType::Bool?"false":"null"));
                 else current->line("ret i8* null");
                 current->terminated=true;
             }
@@ -1959,20 +3220,50 @@ class NativeIRParser {
             }
             if(needsEnvironment) {
                 const size_t firstLine=body.find('\n');
-                if(firstLine!=std::string::npos)body.insert(firstLine+1,"  %env = call i8* @pts_env_create(i8* %parent, i8* null)\n");
+                if(firstLine!=std::string::npos) {
+                    std::string setup="  %env = call i8* @pts_env_create(i8* %parent, i8* null)\n";
+                    if(method)setup+="  call void @pts_env_set(i8* %env, "+cstrArg("self")+", i8* %self)\n";
+                    body.insert(firstLine+1,setup);
+                }
+                body=releaseEnvironmentBeforeReturns(body);
             }
             std::ostringstream signature;
             signature<<"define internal "<<(releaseOptimizations?"fastcc ":"")
                      <<llvmType(resultType,resultBits)<<" @"<<nativeSymbol<<"(";
-            if(needsEnvironment)signature<<"i8* %parent";
-            for(size_t i=0;i<params.size();++i)signature<<(i||needsEnvironment?", ":"")<<llvmType(params[i].type,params[i].bits)<<" %arg"<<i;
-            const bool tinyLeaf=body.size()<=1024&&body.find("call ")==std::string::npos;
-            signature<<") "<<(tinyLeaf?"alwaysinline":"inlinehint")<<" {\n"<<body;
+            if(method)signature<<"i8* %self";
+            if(needsEnvironment)signature<<(method?", ":"")<<"i8* %parent";
+            for(size_t i=0;i<params.size();++i)signature<<(i||needsEnvironment||method?", ":"")<<llvmType(params[i].type,params[i].bits)<<" %arg"<<i;
+            const std::size_t tinyLeafLimit=releaseOptimizations?4096u:1024u;
+            const bool tinyLeaf=(method&&releaseOptimizations&&body.size()<=tinyLeafLimit)||
+                (body.size()<=tinyLeafLimit&&body.find("call ")==std::string::npos);
+            signature<<") "<<(tinyLeaf?"alwaysinline":"inlinehint");
+            if(body.find("call ")==std::string::npos) {
+                signature<<" nounwind";
+                if(body.find("store ")==std::string::npos)signature<<" readonly";
+                if(body.find("br ")==std::string::npos&&body.find("switch ")==std::string::npos)
+                    signature<<" willreturn";
+            }
+            if(debugInfoEnabled)signature<<" !dbg "<<nativeDebugScope;
+            signature<<" {\n"<<body;
             functionsIR<<signature.str();
+            if(method)directMethodSymbols[methodKey]=DirectNativeFunction{
+                nativeSymbol,params,resultType,resultBits,resultUnsigned,needsEnvironment};
 
             std::ostringstream wrapper;
-            wrapper<<"define internal i8* @"<<wrapperSymbol<<"(i8* %parent, i8** %args, i32 %argc) {\nentry:\n";
-            std::string nativeArguments=needsEnvironment?"i8* %parent":std::string{};
+            wrapper<<"define internal i8* @"<<wrapperSymbol<<"("
+                   <<(releaseOptimizations?"i8* noalias %parent, i8** nocapture noalias %args, i32 %argc":
+                        "i8* %parent, i8** %args, i32 %argc")<<")";
+            if(debugInfoEnabled)wrapper<<" !dbg "<<wrapperDebugScope;
+            wrapper<<" {\nentry:\n";
+            std::string nativeArguments;
+            if(method) {
+                wrapper<<"  %native_self = call i8* @pts_env_get(i8* %parent, "<<cstrArg("self")<<")\n";
+                nativeArguments="i8* %native_self";
+            }
+            if(needsEnvironment) {
+                if(!nativeArguments.empty())nativeArguments+=", ";
+                nativeArguments+="i8* %parent";
+            }
             for(size_t i=0;i<params.size();++i) {
                 const auto& parameter=params[i];
                 const std::string boxed="%boxed_arg"+std::to_string(i);
@@ -2004,8 +3295,11 @@ class NativeIRParser {
                 wrapper<<"  "<<boxedResult<<" = call i8* @"<<(resultUnsigned?"pts_uint":"pts_int")<<"("<<resultArgument<<")\n";
             } else if(resultType==NativeType::Float)
                 wrapper<<"  "<<boxedResult<<" = call i8* @pts_float("<<resultArgument<<")\n";
-            else wrapper<<"  "<<boxedResult<<" = call i8* @pts_bool("<<resultArgument<<")\n";
-            wrapper<<"  ret i8* "<<boxedResult<<"\n}\n";
+            else if(resultType==NativeType::Bool)
+                wrapper<<"  "<<boxedResult<<" = call i8* @pts_bool("<<resultArgument<<")\n";
+            else
+                wrapper<<"  ret i8* "<<nativeResult<<"\n}\n";
+            if(resultType!=NativeType::Dynamic)wrapper<<"  ret i8* "<<boxedResult<<"\n}\n";
             functionsIR<<wrapper.str();
         } else {
             std::string body=fn.bodyWithAllocas();
@@ -2015,8 +3309,19 @@ class NativeIRParser {
             if(needsEnvironment) {
                 const size_t firstLine=body.find('\n');
                 if(firstLine!=std::string::npos)body.insert(firstLine+1,"  %env = call i8* @pts_env_create(i8* %parent, i8* null)\n");
+                body=releaseEnvironmentBeforeReturns(body);
             }
-            std::ostringstream signature;signature<<"define internal i8* @"<<wrapperSymbol<<"(i8* %parent, i8** %args, i32 %argc) {\n"<<body;
+            std::ostringstream signature;
+            signature<<"define internal i8* @"<<wrapperSymbol<<"("
+                     <<(releaseOptimizations?"i8* noalias %parent, i8** nocapture noalias %args, i32 %argc":
+                          "i8* %parent, i8** %args, i32 %argc")<<")";
+            if(body.find("call ")==std::string::npos) {
+                signature<<" nounwind readonly";
+                if(body.find("br ")==std::string::npos&&body.find("switch ")==std::string::npos)
+                    signature<<" willreturn";
+            }
+            if(debugInfoEnabled)signature<<" !dbg "<<wrapperDebugScope;
+            signature<<" {\n"<<body;
             functionsIR<<signature.str();
         }
         current=outer;
@@ -2138,9 +3443,18 @@ class NativeIRParser {
         const std::string symbol="pts_fn_"+std::to_string(functionIndex++);auto* outer=current;FunctionContext fn;current=&fn;fn.start("entry");fn.line("%env = call i8* @pts_env_create(i8* %parent, i8* null)");
         auto self=call("pts_env_get","i8* %parent, "+cstrArg("self"));envSet("%env","self",self);fn.env="%env";
         for(size_t i=0;i<params.size();++i){auto arg=call("pts_arg","i8** %args, i32 "+std::to_string(i));if(params[i].type!=NativeType::Dynamic){const std::string type=llvmType(params[i].type,params[i].bits);const std::string slot=fn.addLocal(params[i].name,params[i].type,params[i].bits,params[i].isUnsigned,type);const std::string value=convertValue(NativeExpr{NativeExpr::Kind::Value,arg,{},{}},params[i].type,params[i].bits,params[i].isUnsigned);fn.line("store "+type+" "+value+", "+type+"* "+slot);}else { envSet("%env",params[i].name,arg);fn.dynamicLocals.insert(params[i].name); }}
-        parseBody(false,[&](){if(!current->terminated){current->line("ret i8* null");current->terminated=true;}});fn.body<<"}\n";functionsIR<<"define internal i8* @"<<symbol<<"(i8* %parent, i8** %args, i32 %argc) {\n"<<fn.bodyWithAllocas();current=outer;callVoid("pts_register_method",cstrArg(currentClass)+", "+cstrArg(cppIdentifier(name.text))+", i8* "+functionPointer(symbol));
+        parseBody(false,[&](){if(!current->terminated){current->line("ret i8* null");current->terminated=true;}});
+        fn.body<<"}\n";
+        functionsIR<<"define internal i8* @"<<symbol<<"("
+                   <<(releaseOptimizations?"i8* noalias %parent, i8** nocapture noalias %args, i32 %argc":
+                        "i8* %parent, i8** %args, i32 %argc")
+                   <<") {\n"<<releaseEnvironmentBeforeReturns(fn.bodyWithAllocas());
+        current=outer;
+        callVoid("pts_register_method",cstrArg(currentClass)+", "+cstrArg(cppIdentifier(name.text))+", i8* "+functionPointer(symbol));
     }
     void parseFunction(bool method=false) {
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
         take();Token name=expectName("Fonksiyon adi bekleniyordu.");auto params=parameterDefinitions();
         if(method&&std::any_of(params.begin(),params.end(),[](const Parameter& parameter){return parameter.type==NativeType::Function;}))
             throw CompileError(lineMessage(name.line,"Method callback parametreleri bu surumde desteklenmiyor."));
@@ -2152,7 +3466,7 @@ class NativeIRParser {
             const auto integer=integerTypeInfo(typeName);
             if(integer.valid){resultBits=integer.bits;resultUnsigned=integer.isUnsigned;}
         }
-        addFunction(cppIdentifier(name.text),params,method,true,resultType,resultBits,resultUnsigned);
+        addFunction(cppIdentifier(name.text),params,method,true,resultType,resultBits,resultUnsigned,name.line);
     }
     fs::path resolveModule(const std::string& module) {
         fs::path relative;
@@ -2174,8 +3488,10 @@ class NativeIRParser {
         std::ifstream input(path,std::ios::binary);
         if(!input)throw CompileError("Modul dosyasi acilamadi: "+path.string());
         std::string source((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        auto moduleTokens=Lexer(source).scan();
+        scanForMaliciousCode(moduleTokens);
         auto oldTokens=std::move(tokens);size_t oldPos=pos;fs::path oldPath=sourcePath;std::string oldPrefix=modulePrefix;
-        tokens=Lexer(source).scan();pos=0;sourcePath=path;modulePrefix=prefix;preloadConfiguredScalars();
+        tokens=std::move(moduleTokens);pos=0;sourcePath=path;modulePrefix=prefix;preloadConfiguredScalars();
         try {
             while(!is(Kind::End)){skipLines();if(is(Kind::End))break;if(is(Kind::Indent)||is(Kind::Dedent))throw CompileError(lineMessage(token().line,"Beklenmeyen girinti."));statement();}
         } catch(...) { tokens=std::move(oldTokens);pos=oldPos;sourcePath=oldPath;modulePrefix=oldPrefix;throw; }
@@ -2263,40 +3579,876 @@ class NativeIRParser {
         endLine();
     }
     void parseIf() {
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
         take();std::string truth=truthValue(expression());std::string yes=current->newLabel("if_yes_"),no=current->newLabel("if_no_"),end=current->newLabel("if_end_");current->line("br i1 "+truth+", label %"+yes+", label %"+no);current->terminated=true;current->start(yes);parseBody(true);current->branch(end);current->start(no);
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
         if(matchWord("elif")){ // Re-enter the same conditional parser after consuming elif.
-            std::string t=truthValue(expression());std::string y=current->newLabel("elif_yes_"),n=current->newLabel("elif_no_");current->line("br i1 "+t+", label %"+y+", label %"+n);current->terminated=true;current->start(y);parseBody(true);current->branch(end);current->start(n);if(matchWord("else")){parseBody(true);current->branch(end);}else current->branch(end);
+            std::string t=truthValue(expression());std::string y=current->newLabel("elif_yes_"),n=current->newLabel("elif_no_");current->line("br i1 "+t+", label %"+y+", label %"+n);current->terminated=true;current->start(y);parseBody(true);current->branch(end);current->start(n);current->releaseInt64StorageProofLocals.clear();current->releaseZeroStartIntLocals.clear();if(matchWord("else")){parseBody(true);current->branch(end);}else current->branch(end);
         } else if(matchWord("else")){parseBody(true);current->branch(end);}else current->branch(end);
         current->start(end);
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
+    }
+    void parseMatch() {
+        take();
+        NativeExpr selected=materialize(expression());
+        expect(Kind::Colon,"match/switch basligi ':' ile bitmeli.");
+        while(is(Kind::Newline))take();
+        expect(Kind::Indent,"match/switch govdesi girintili olmali.");
+        const std::string end=current->newLabel("match_end_");
+        bool anyCase=false;
+        bool hasDefault=false;
+        while(!is(Kind::Dedent)&&!is(Kind::End)) {
+            skipLines();
+            if(is(Kind::Dedent)||is(Kind::End))break;
+            if(!is(Kind::Identifier))
+                throw CompileError(lineMessage(token().line,"match govdesinde case veya default bekleniyordu."));
+            const std::string arm=canonicalWord(token().text);
+            if(arm=="case"||arm=="when") {
+                if(hasDefault)throw CompileError(lineMessage(token().line,"default/esle match blogunda son arm olmali."));
+                take();
+                NativeExpr caseValue=expression();
+                NativeExpr comparison=binaryValue("==",selected,std::move(caseValue));
+                const std::string condition=truthValue(std::move(comparison));
+                expect(Kind::Colon,"case etiketi ':' ile bitmeli.");
+                const std::string body=current->newLabel("match_case_");
+                const std::string next=current->newLabel("match_next_");
+                current->line("br i1 "+condition+", label %"+body+", label %"+next);
+                current->terminated=true;
+                current->start(body);
+                parseBody(false);
+                current->branch(end);
+                current->start(next);
+                anyCase=true;
+                continue;
+            }
+            if(arm=="default"||arm=="else") {
+                if(hasDefault)throw CompileError(lineMessage(token().line,"match blogunda yalnizca bir default/esle arm olabilir."));
+                take();
+                expect(Kind::Colon,"default/esle etiketi ':' ile bitmeli.");
+                const std::string body=current->newLabel("match_default_");
+                current->branch(body);
+                current->start(body);
+                parseBody(false);
+                current->branch(end);
+                hasDefault=true;
+                continue;
+            }
+            throw CompileError(lineMessage(token().line,"match govdesinde case veya default bekleniyordu."));
+        }
+        expect(Kind::Dedent,"match/switch govdesi kapatilamadi.");
+        if(!anyCase)throw CompileError(lineMessage(token().line,"match/switch en az bir case icermeli."));
+        if(!hasDefault)current->branch(end);
+        current->start(end);
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
+    }
+    void parseTry() {
+        take();
+        const std::string errorSlot="%local"+std::to_string(current->local++);
+        current->allocas<<"  "<<errorSlot<<" = alloca i8*\n";
+        current->line("store i8* null, i8** "+errorSlot);
+        const std::string catchLabel=current->newLabel("try_catch_");
+        const std::string end=current->newLabel("try_end_");
+        current->exceptionTargets.push_back({catchLabel,errorSlot,current->loops.size()});
+        parseBody(true);
+        current->exceptionTargets.pop_back();
+        current->branch(end);
+        if(!matchWord("catch")&&!matchWord("except"))
+            throw CompileError(lineMessage(token().line,"try blogunu catch hataDegiskeni: blogu izlemeli."));
+        std::string errorName;
+        if(!is(Kind::Colon)) {
+            Token errorToken=expectName("catch sonrasinda hata degiskeni bekleniyordu.");
+            errorName=cppIdentifier(errorToken.text);
+            if(current->locals.contains(errorName))
+                throw CompileError(lineMessage(errorToken.line,"catch degiskeni mevcut yerel degiskeni golgeleyemez."));
+        }
+        expect(Kind::Colon,"catch blogu ':' ile bitmeli.");
+        current->start(catchLabel);
+        if(!errorName.empty()) {
+            const std::string error=current->temp();
+            current->line(error+" = load i8*, i8** "+errorSlot);
+            envSet(current->env,errorName,error);
+            current->dynamicLocals.insert(errorName);
+        }
+        parseBody(false);
+        current->branch(end);
+        current->start(end);
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
+    }
+    // Fuse only the exact append/increment body; other loop shapes keep normal lowering.
+    bool tryParseReleaseIntListAppendWhile() {
+        if(!releaseOptimizations||!supportsReleaseRangeFusion||!word("while"))return false;
+        std::size_t cursor=pos+1;
+        const auto tokenAt=[&](std::size_t index)->const Token& {
+            return tokens[std::min(index,tokens.size()-1)];
+        };
+        const auto skipNewlines=[&](std::size_t& index) {
+            while(tokenAt(index).kind==Kind::Newline)++index;
+        };
+        if(tokenAt(cursor).kind!=Kind::Identifier)return false;
+        const std::string indexName=cppIdentifier(tokenAt(cursor++).text);
+        if(tokenAt(cursor++).kind!=Kind::Less)return false;
+        bool negativeLimit=false;
+        if(tokenAt(cursor).kind==Kind::Minus){negativeLimit=true;++cursor;}
+        if(tokenAt(cursor).kind!=Kind::Number)return false;
+        const std::string& limitText=tokenAt(cursor++).text;
+        std::int64_t limit=0;
+        const auto parsed=std::from_chars(limitText.data(),limitText.data()+limitText.size(),limit,10);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=limitText.data()+limitText.size())return false;
+        if(negativeLimit) {
+            if(limit==std::numeric_limits<std::int64_t>::min())return false;
+            limit=-limit;
+        }
+        if(tokenAt(cursor++).kind!=Kind::Colon)return false;
+        skipNewlines(cursor);
+        if(tokenAt(cursor++).kind!=Kind::Indent)return false;
+        if(tokenAt(cursor).kind!=Kind::Identifier)return false;
+        const std::string listName=cppIdentifier(tokenAt(cursor++).text);
+        if(tokenAt(cursor++).kind!=Kind::Dot||tokenAt(cursor).kind!=Kind::Identifier)return false;
+        const std::string method=canonicalWord(tokenAt(cursor++).text);
+        if(method!="add"&&method!="ekle")return false;
+        if(tokenAt(cursor++).kind!=Kind::LParen||tokenAt(cursor).kind!=Kind::Identifier||
+            cppIdentifier(tokenAt(cursor++).text)!=indexName||tokenAt(cursor++).kind!=Kind::RParen)
+            return false;
+        if(tokenAt(cursor++).kind!=Kind::Newline||tokenAt(cursor).kind!=Kind::Identifier||
+            cppIdentifier(tokenAt(cursor++).text)!=indexName||tokenAt(cursor++).kind!=Kind::PlusAssign||
+            tokenAt(cursor).kind!=Kind::Number||tokenAt(cursor++).text!="1")
+            return false;
+        if(tokenAt(cursor++).kind!=Kind::Newline)return false;
+        skipNewlines(cursor);
+        if(tokenAt(cursor++).kind!=Kind::Dedent)return false;
+
+        const auto indexLocal=current->locals.find(indexName);
+        const auto listSlot=current->listValueSlots.find(listName);
+        const auto elementType=current->listElementTypes.find(listName);
+        if(indexLocal==current->locals.end()||indexLocal->second.type!=NativeType::Int||
+            indexLocal->second.bits!=64||indexLocal->second.isUnsigned||current->isConstLocal(indexName)||
+            current->iterNativeIntSlots.contains(indexName)||current->iterValueSlots.contains(indexName)||
+            current->iterNativeIntSlots.contains(listName)||current->iterValueSlots.contains(listName)||
+            listSlot==current->listValueSlots.end()||elementType==current->listElementTypes.end()||
+            canonicalWord(elementType->second)!="int")
+            return false;
+
+        pos=cursor;
+        const std::string listPointer=current->temp();
+        current->line(listPointer+" = load i8*, i8** "+listSlot->second);
+        const std::string start=current->temp();
+        current->line(start+" = load i64, i64* "+indexLocal->second.slot);
+        const std::string final=scalarCall("i64","pts_list_add_i64_range_slot",
+            "i8* "+listPointer+", i64 "+start+", i64 "+std::to_string(limit));
+        current->line("store i64 "+final+", i64* "+indexLocal->second.slot);
+        current->releaseInt64StorageProofLocals.erase(listName);
+        current->releaseZeroStartIntLocals.erase(indexName);
+        return true;
+    }
+    std::optional<ReleaseIntListAppendPlan> releaseIntListAppendWhilePlan() const {
+        if(!releaseOptimizations||!supportsReleaseRangeFusion||!word("while"))return std::nullopt;
+        std::size_t cursor=pos+1;
+        const auto tokenAt=[&](std::size_t index)->const Token& {
+            return tokens[std::min(index,tokens.size()-1)];
+        };
+        const auto skipNewlines=[&](std::size_t& index) {
+            while(tokenAt(index).kind==Kind::Newline)++index;
+        };
+        if(tokenAt(cursor).kind!=Kind::Identifier)return std::nullopt;
+        const std::string indexName=cppIdentifier(tokenAt(cursor++).text);
+        if(tokenAt(cursor++).kind!=Kind::Less)return std::nullopt;
+        bool negativeLimit=false;
+        if(tokenAt(cursor).kind==Kind::Minus){negativeLimit=true;++cursor;}
+        if(tokenAt(cursor).kind!=Kind::Number)return std::nullopt;
+        const std::string& limitText=tokenAt(cursor++).text;
+        std::int64_t limit=0;
+        const auto parsed=std::from_chars(limitText.data(),limitText.data()+limitText.size(),limit,10);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=limitText.data()+limitText.size())return std::nullopt;
+        if(negativeLimit) {
+            if(limit==std::numeric_limits<std::int64_t>::min())return std::nullopt;
+            limit=-limit;
+        }
+        if(tokenAt(cursor++).kind!=Kind::Colon)return std::nullopt;
+        skipNewlines(cursor);
+        if(tokenAt(cursor++).kind!=Kind::Indent)return std::nullopt;
+
+        const auto indexLocal=current->locals.find(indexName);
+        if(indexLocal==current->locals.end()||indexLocal->second.type!=NativeType::Int||
+            indexLocal->second.bits!=64||indexLocal->second.isUnsigned||current->isConstLocal(indexName)||
+            current->iterNativeIntSlots.contains(indexName)||current->iterValueSlots.contains(indexName))
+            return std::nullopt;
+
+        const auto numericExpression=[&](std::size_t begin,std::size_t end) {
+            if(begin>=end)return false;
+            int depth=0;
+            for(std::size_t index=begin;index<end;++index) {
+                const Token& part=tokenAt(index);
+                switch(part.kind) {
+                case Kind::Identifier: {
+                    const std::string name=cppIdentifier(part.text);
+                    const auto local=current->locals.find(name);
+                    if(local==current->locals.end()||local->second.type!=NativeType::Int||
+                        local->second.bits!=64||local->second.isUnsigned||
+                        current->dynamicLocals.contains(name))return false;
+                    break;
+                }
+                case Kind::Number:
+                    if(part.text.empty()||!std::all_of(part.text.begin(),part.text.end(),
+                        [](unsigned char ch){return ch>='0'&&ch<='9';}))return false;
+                    break;
+                case Kind::LParen: ++depth; break;
+                case Kind::RParen: if(--depth<0)return false; break;
+                case Kind::Plus: case Kind::Minus: case Kind::Star: case Kind::Slash:
+                case Kind::Percent: case Kind::BitAnd: case Kind::BitOr: case Kind::BitXor:
+                case Kind::ShiftLeft: case Kind::ShiftRight: case Kind::Tilde:
+                    break;
+                default: return false;
+                }
+            }
+            return depth==0;
+        };
+
+        std::string listName;
+        bool sawAppend=false;
+        bool sawIndexIncrement=false;
+        for(;;) {
+            skipNewlines(cursor);
+            if(tokenAt(cursor).kind==Kind::Dedent)break;
+            const std::size_t begin=cursor;
+            while(tokenAt(cursor).kind!=Kind::Newline&&tokenAt(cursor).kind!=Kind::Dedent&&
+                tokenAt(cursor).kind!=Kind::End&&tokenAt(cursor).kind!=Kind::Indent)++cursor;
+            const std::size_t end=cursor;
+            if(begin==end||tokenAt(cursor).kind!=Kind::Newline)return std::nullopt;
+
+            if(tokenAt(begin).kind==Kind::Identifier&&tokenAt(begin+1).kind==Kind::Dot&&
+                tokenAt(begin+2).kind==Kind::Identifier&&
+                (canonicalWord(tokenAt(begin+2).text)=="add"||canonicalWord(tokenAt(begin+2).text)=="ekle")&&
+                tokenAt(begin+3).kind==Kind::LParen) {
+                if(sawAppend)return std::nullopt;
+                listName=cppIdentifier(tokenAt(begin).text);
+                int depth=0;
+                std::size_t close=end;
+                for(std::size_t index=begin+3;index<end;++index) {
+                    if(tokenAt(index).kind==Kind::LParen)++depth;
+                    else if(tokenAt(index).kind==Kind::RParen&&--depth==0) {
+                        close=index;
+                        break;
+                    }
+                }
+                if(close!=end-1||!numericExpression(begin+4,close))return std::nullopt;
+                sawAppend=true;
+            } else {
+                if(tokenAt(begin).kind!=Kind::Identifier||begin+2>=end)return std::nullopt;
+                const std::string target=cppIdentifier(tokenAt(begin).text);
+                const Kind assignment=tokenAt(begin+1).kind;
+                if(target==indexName) {
+                    if(sawIndexIncrement||assignment!=Kind::PlusAssign||end!=begin+3||
+                        tokenAt(begin+2).kind!=Kind::Number||tokenAt(begin+2).text!="1")
+                        return std::nullopt;
+                    sawIndexIncrement=true;
+                } else {
+                    const auto local=current->locals.find(target);
+                    const bool supportedAssignment=assignment==Kind::Assign||assignment==Kind::PlusAssign||
+                        assignment==Kind::MinusAssign||assignment==Kind::StarAssign||
+                        assignment==Kind::SlashAssign||assignment==Kind::PercentAssign||
+                        assignment==Kind::BitAndAssign||assignment==Kind::BitOrAssign||
+                        assignment==Kind::BitXorAssign||assignment==Kind::ShiftLeftAssign||
+                        assignment==Kind::ShiftRightAssign;
+                    if(sawIndexIncrement||!supportedAssignment||local==current->locals.end()||
+                        local->second.type!=NativeType::Int||local->second.bits!=64||
+                        local->second.isUnsigned||current->isConstLocal(target)||
+                        current->dynamicLocals.contains(target)||
+                        !numericExpression(begin+2,end))return std::nullopt;
+                }
+            }
+            ++cursor;
+            if(sawIndexIncrement) {
+                skipNewlines(cursor);
+                if(tokenAt(cursor).kind!=Kind::Dedent)return std::nullopt;
+            }
+        }
+        if(!sawAppend||!sawIndexIncrement||tokenAt(cursor).kind!=Kind::Dedent)return std::nullopt;
+        const auto listSlot=current->listValueSlots.find(listName);
+        const auto elementType=current->listElementTypes.find(listName);
+        if(listSlot==current->listValueSlots.end()||elementType==current->listElementTypes.end()||
+            canonicalWord(elementType->second)!="int"||current->isConstLocal(listName)||
+            current->iterNativeIntSlots.contains(listName)||current->iterValueSlots.contains(listName))
+            return std::nullopt;
+        const bool guaranteedFastBuffer=current->loops.empty()&&
+            current->releaseInt64StorageProofLocals.contains(listName)&&
+            current->releaseZeroStartIntLocals.contains(indexName)&&
+            limit>=1024&&limit<=16*1024*1024;
+        return ReleaseIntListAppendPlan{
+            indexName,listName,limit,indexLocal->second.slot,listSlot->second,guaranteedFastBuffer};
+    }
+    bool tryParseReleaseIntListSumFor(const std::string& itemName,const std::string& list,bool nativeIntIteration) {
+        if(!releaseOptimizations||!nativeIntIteration||!is(Kind::Colon))return false;
+        std::size_t cursor=pos;
+        const auto tokenAt=[&](std::size_t index)->const Token& {
+            return tokens[std::min(index,tokens.size()-1)];
+        };
+        const auto skipNewlines=[&](std::size_t& index) {
+            while(tokenAt(index).kind==Kind::Newline)++index;
+        };
+        if(tokenAt(cursor++).kind!=Kind::Colon)return false;
+        skipNewlines(cursor);
+        if(tokenAt(cursor++).kind!=Kind::Indent||tokenAt(cursor).kind!=Kind::Identifier)return false;
+        const std::string accumulatorName=cppIdentifier(tokenAt(cursor++).text);
+        if(tokenAt(cursor++).kind!=Kind::PlusAssign||tokenAt(cursor).kind!=Kind::Identifier||
+            cppIdentifier(tokenAt(cursor++).text)!=itemName)return false;
+        std::int64_t multiplier=1;
+        if(tokenAt(cursor).kind==Kind::Star) {
+            ++cursor;
+            bool negative=false;
+            if(tokenAt(cursor).kind==Kind::Minus){negative=true;++cursor;}
+            if(tokenAt(cursor).kind!=Kind::Number)return false;
+            std::string factorText=negative?"-":"";
+            factorText+=tokenAt(cursor++).text;
+            const auto parsed=std::from_chars(factorText.data(),factorText.data()+factorText.size(),multiplier,10);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=factorText.data()+factorText.size())return false;
+        }
+        if(tokenAt(cursor++).kind!=Kind::Newline)return false;
+        skipNewlines(cursor);
+        if(tokenAt(cursor++).kind!=Kind::Dedent)return false;
+        const auto accumulator=current->locals.find(accumulatorName);
+        if(accumulatorName==itemName||accumulator==current->locals.end()||
+            accumulator->second.type!=NativeType::Int||accumulator->second.bits!=64||
+            accumulator->second.isUnsigned||current->isConstLocal(accumulatorName)||
+            current->dynamicLocals.contains(accumulatorName)||
+            current->iterNativeIntSlots.contains(accumulatorName)||
+            current->iterValueSlots.contains(accumulatorName)||
+            current->locals.contains(itemName)||current->iterNativeIntSlots.contains(itemName)||
+            current->iterValueSlots.contains(itemName))
+            return false;
+
+        pos=cursor;
+        const std::string envValueCacheSlot="%local"+std::to_string(current->local++);
+        current->allocas<<"  "<<envValueCacheSlot<<" = alloca i8*\n";
+        current->line("store i8* null, i8** "+envValueCacheSlot);
+        const std::string sum=scalarCall("i64","pts_list_sum_i64_slot",
+            "i8* "+list+", i8* "+current->env+", "+cstrArg(itemName)+", i8** "+envValueCacheSlot);
+        std::string contribution=sum;
+        if(multiplier!=1) {
+            contribution=current->temp();
+            current->line(contribution+" = mul"+std::string(releaseOverflowUndefined?" nsw":"")+
+                " i64 "+sum+", "+std::to_string(multiplier));
+        }
+        const std::string previous=current->temp();
+        current->line(previous+" = load i64, i64* "+accumulator->second.slot);
+        const std::string result=current->temp();
+        current->line(result+" = add"+std::string(releaseOverflowUndefined?" nsw":"")+" i64 "+previous+", "+contribution);
+        current->line("store i64 "+result+", i64* "+accumulator->second.slot);
+        current->dynamicLocals.insert(itemName);
+        return true;
+    }
+    std::optional<std::pair<std::string,std::string>> releaseFixedArrayLoopBoundsProof() const {
+        if(!releaseOptimizations||!word("while"))return std::nullopt;
+        // Only a fresh zero-based counter with one fixed-array write and a unit increment is proven.
+        const auto tokenAt=[&](std::size_t index)->const Token& {
+            return tokens[std::min(index,tokens.size()-1)];
+        };
+        std::size_t cursor=pos+1;
+        if(tokenAt(cursor).kind!=Kind::Identifier)return std::nullopt;
+        const std::string indexName=cppIdentifier(tokenAt(cursor++).text);
+        if(tokenAt(cursor++).kind!=Kind::Less||tokenAt(cursor).kind!=Kind::Number)return std::nullopt;
+        std::int64_t limit=0;
+        const std::string& limitText=tokenAt(cursor++).text;
+        const auto parsed=std::from_chars(limitText.data(),limitText.data()+limitText.size(),limit,10);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=limitText.data()+limitText.size()||limit<0)
+            return std::nullopt;
+        if(tokenAt(cursor++).kind!=Kind::Colon)return std::nullopt;
+        while(tokenAt(cursor).kind==Kind::Newline)++cursor;
+        if(tokenAt(cursor++).kind!=Kind::Indent||tokenAt(cursor).kind!=Kind::Identifier)
+            return std::nullopt;
+        const std::string arrayName=cppIdentifier(tokenAt(cursor++).text);
+        if(tokenAt(cursor++).kind!=Kind::LBracket||tokenAt(cursor).kind!=Kind::Identifier||
+            cppIdentifier(tokenAt(cursor++).text)!=indexName||tokenAt(cursor++).kind!=Kind::RBracket||
+            tokenAt(cursor++).kind!=Kind::Assign||tokenAt(cursor).kind!=Kind::Number)
+            return std::nullopt;
+        ++cursor;
+        if(tokenAt(cursor++).kind!=Kind::Newline||tokenAt(cursor).kind!=Kind::Identifier||
+            cppIdentifier(tokenAt(cursor++).text)!=indexName||tokenAt(cursor++).kind!=Kind::PlusAssign||
+            tokenAt(cursor).kind!=Kind::Number||tokenAt(cursor++).text!="1"||
+            tokenAt(cursor++).kind!=Kind::Newline)
+            return std::nullopt;
+        while(tokenAt(cursor).kind==Kind::Newline)++cursor;
+        if(tokenAt(cursor++).kind!=Kind::Dedent)return std::nullopt;
+        const auto indexLocal=current->locals.find(indexName);
+        const auto fixedArray=current->fixedArrays.find(arrayName);
+        if(indexLocal==current->locals.end()||indexLocal->second.type!=NativeType::Int||
+            indexLocal->second.bits!=64||indexLocal->second.isUnsigned||current->isConstLocal(indexName)||
+            fixedArray==current->fixedArrays.end()||fixedArray->second.elementType!=NativeType::Int||
+            static_cast<std::uint64_t>(limit)>fixedArray->second.length)
+            return std::nullopt;
+
+        std::size_t previousEnd=pos;
+        while(previousEnd>0&&tokenAt(previousEnd-1).kind==Kind::Newline)--previousEnd;
+        std::size_t previousStart=previousEnd;
+        while(previousStart>0&&tokenAt(previousStart-1).kind!=Kind::Newline&&
+            tokenAt(previousStart-1).kind!=Kind::Indent&&tokenAt(previousStart-1).kind!=Kind::Dedent)
+            --previousStart;
+        if(tokenAt(previousStart).kind!=Kind::Identifier||canonicalWord(tokenAt(previousStart).text)!="int"||
+            tokenAt(previousStart+1).kind!=Kind::Identifier||
+            cppIdentifier(tokenAt(previousStart+1).text)!=indexName||
+            tokenAt(previousStart+2).kind!=Kind::Assign||tokenAt(previousStart+3).kind!=Kind::Number||
+            tokenAt(previousStart+3).text!="0"||tokenAt(previousStart+4).kind!=Kind::Newline)
+            return std::nullopt;
+        return std::pair<std::string,std::string>{indexName,arrayName};
     }
     void parseWhile() {
-        take();std::string conditionLabel=current->newLabel("while_cond_"),bodyLabel=current->newLabel("while_body_"),endLabel=current->newLabel("while_end_");current->branch(conditionLabel);current->start(conditionLabel);std::string t=truthValue(expression());current->line("br i1 "+t+", label %"+bodyLabel+", label %"+endLabel);current->terminated=true;current->start(bodyLabel);current->loops.push_back({endLabel,conditionLabel,createLoopMetadata()});parseBody(true);current->branch(conditionLabel);current->loops.pop_back();current->start(endLabel);
+        if(tryParseReleaseIntListAppendWhile())return;
+        const auto appendPlan=releaseIntListAppendWhilePlan();
+        const auto boundsProof=releaseFixedArrayLoopBoundsProof();
+        std::string appendListPointer;
+        std::string appendStart;
+        std::string appendBaseSlot;
+        std::string appendCursorSlot;
+        if(appendPlan) {
+            appendListPointer=current->temp();
+            current->line(appendListPointer+" = load i8*, i8** "+appendPlan->listSlot);
+            appendStart=current->temp();
+            current->line(appendStart+" = load i64, i64* "+appendPlan->indexSlot);
+            appendCursorSlot="%local"+std::to_string(current->local++);
+            current->allocas<<"  "<<appendCursorSlot<<" = alloca i64*\n";
+            const std::string appendBuffer=current->temp();
+            current->line(appendBuffer+" = call i64* @pts_list_i64_append_prepare_slot(i8* "+
+                appendListPointer+", i64 "+appendStart+", i64 "+std::to_string(appendPlan->limit)+")");
+            current->line("store i64* "+appendBuffer+", i64** "+appendCursorSlot);
+        }
+        take();
+        const std::string conditionLabel=current->newLabel("while_cond_");
+        const std::string bodyLabel=current->newLabel("while_body_");
+        const std::string endLabel=current->newLabel("while_end_");
+        current->branch(conditionLabel);
+        current->start(conditionLabel);
+        const std::string condition=truthValue(expression());
+        current->line("br i1 "+condition+", label %"+bodyLabel+", label %"+endLabel);
+        current->terminated=true;
+        current->start(bodyLabel);
+        current->loops.push_back({endLabel,conditionLabel,createLoopMetadata()});
+        const auto previousAppend=activeReleaseIntListAppend;
+        if(appendPlan)
+            activeReleaseIntListAppend=ActiveReleaseIntListAppend{
+                appendPlan->listName,appendCursorSlot,appendPlan->guaranteedFastBuffer};
+        std::string boundsProofKey;
+        bool insertedBoundsProof=false;
+        if(boundsProof) {
+            boundsProofKey=boundsProof->second+"\n"+boundsProof->first;
+            insertedBoundsProof=current->releaseBoundsSafeArrayIndices.insert(boundsProofKey).second;
+        }
+        parseBody(true);
+        activeReleaseIntListAppend=previousAppend;
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
+        if(insertedBoundsProof)current->releaseBoundsSafeArrayIndices.erase(boundsProofKey);
+        current->branch(conditionLabel);
+        current->loops.pop_back();
+        current->start(endLabel);
+    }
+    bool releaseNativeIntLoopBodySafe(const std::string& itemName) const {
+        if(!releaseOptimizations||!is(Kind::Colon))return false;
+        std::size_t cursor=pos;
+        const auto tokenAt=[&](std::size_t index)->const Token& {
+            return tokens[std::min(index,tokens.size()-1)];
+        };
+        if(tokenAt(cursor++).kind!=Kind::Colon)return false;
+        while(tokenAt(cursor).kind==Kind::Newline)++cursor;
+        if(tokenAt(cursor++).kind!=Kind::Indent)return false;
+        for(;tokenAt(cursor).kind!=Kind::End;++cursor) {
+            const Token& currentToken=tokenAt(cursor);
+            if(currentToken.kind==Kind::Indent)return false;
+            if(currentToken.kind==Kind::Dedent)return true;
+            if(currentToken.kind==Kind::Dot||currentToken.kind==Kind::LBracket)return false;
+            if(currentToken.kind!=Kind::Identifier)continue;
+            if(tokenAt(cursor+1).kind==Kind::LParen)return false;
+            if(cppIdentifier(currentToken.text)!=itemName)continue;
+            const Kind next=tokenAt(cursor+1).kind;
+            if(next==Kind::Assign||next==Kind::PlusAssign||next==Kind::MinusAssign||
+                next==Kind::StarAssign||next==Kind::SlashAssign||next==Kind::PercentAssign||
+                next==Kind::BitAndAssign||next==Kind::BitOrAssign||next==Kind::BitXorAssign||
+                next==Kind::ShiftLeftAssign||next==Kind::ShiftRightAssign)return false;
+        }
+        return false;
+    }
+    void parseRangeFor(const Token& item,const std::string& itemName,NativeExpr first,NativeExpr limit) {
+        first=materialize(std::move(first));
+        limit=materialize(std::move(limit));
+        if((first.type!=NativeType::Int&&first.type!=NativeType::Dynamic)||
+           (limit.type!=NativeType::Int&&limit.type!=NativeType::Dynamic))
+            throw CompileError(lineMessage(item.line,"Aralik dongusu sinirlari tam sayi olmali."));
+        const std::string startValue=convertValue(std::move(first),NativeType::Int,64,false);
+        const std::string endValue=convertValue(std::move(limit),NativeType::Int,64,false);
+        std::string slot;
+        const auto existing=current->locals.find(itemName);
+        if(existing!=current->locals.end()) {
+            if(existing->second.type!=NativeType::Int)
+                throw CompileError(lineMessage(item.line,"Aralik dongusu degiskeni tam sayi yereli olmali."));
+            slot=existing->second.slot;
+        } else {
+            slot=current->addLocal(itemName,NativeType::Int,64,false,"i64");
+        }
+        current->dynamicLocals.erase(itemName);
+        current->line("store i64 "+startValue+", i64* "+slot);
+        const std::string condition=current->newLabel("for_range_cond_");
+        const std::string body=current->newLabel("for_range_body_");
+        const std::string step=current->newLabel("for_range_step_");
+        const std::string end=current->newLabel("for_range_end_");
+        current->branch(condition);
+        current->start(condition);
+        const std::string index=current->temp();
+        current->line(index+" = load i64, i64* "+slot);
+        const std::string hasNext=current->temp();
+        current->line(hasNext+" = icmp slt i64 "+index+", "+endValue);
+        current->line("br i1 "+hasNext+", label %"+body+", label %"+end);
+        current->terminated=true;
+        current->start(body);
+        current->loops.push_back({end,step,createLoopMetadata()});
+        parseBody(true);
+        current->branch(step);
+        current->loops.pop_back();
+        current->start(step);
+        const std::string currentValue=current->temp();
+        current->line(currentValue+" = load i64, i64* "+slot);
+        const std::string next=current->temp();
+        current->line(next+" = add nsw i64 "+currentValue+", 1");
+        current->line("store i64 "+next+", i64* "+slot);
+        current->branch(condition);
+        current->start(end);
     }
     void parseFor(bool eachPrefix=false) {
-        if(!eachPrefix)take();matchWord("each");Token item=expectName("Dongu degiskeni bekleniyordu.");if(!matchWord("in"))throw CompileError(lineMessage(token().line,"for dongusunde in/icin bekleniyordu."));std::string list=valueOf(expression());bool colon=is(Kind::Colon);
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
+        if(!eachPrefix) take();
+        matchWord("each");
+        Token item=expectName("Dongu degiskeni bekleniyordu.");
+        if(!matchWord("in")) throw CompileError(lineMessage(token().line,"for dongusunde in/icin bekleniyordu."));
         const std::string itemName=cppIdentifier(item.text);
-        if(current->isConstLocal(itemName))throw CompileError(lineMessage(item.line,"Dongu degiskeni const yerel degiskeni golgeleyemez: "+itemName));
-        std::string iter=call("pts_iter_begin","i8* "+list);std::string cond=current->newLabel("for_cond_"),body=current->newLabel("for_body_"),end=current->newLabel("for_end_");current->branch(cond);current->start(cond);std::string itemValue=call("pts_iter_next","i8* "+iter);std::string has=current->temp();current->line(has+" = icmp ne i8* "+itemValue+", null");current->line("br i1 "+has+", label %"+body+", label %"+end);current->terminated=true;current->start(body);envSet(current->env,itemName,itemValue);current->dynamicLocals.insert(itemName);current->loops.push_back({end,cond,createLoopMetadata()});parseBody(colon);current->branch(cond);current->loops.pop_back();current->start(end);
+        if(current->isConstLocal(itemName)) throw CompileError(lineMessage(item.line,"Dongu degiskeni const yerel degiskeni golgeleyemez: "+itemName));
+        if(matchWord("range")) {
+            expect(Kind::LParen,"range(...) icinde '(' bekleniyordu.");
+            NativeExpr first=expression();
+            expect(Kind::Comma,"range(start, end) icinde ',' bekleniyordu.");
+            NativeExpr limit=expression();
+            expect(Kind::RParen,"range(...) icinde ')' bekleniyordu.");
+            parseRangeFor(item,itemName,std::move(first),std::move(limit));
+            return;
+        }
+        NativeExpr first=expression();
+        if(match(Kind::Range)) {
+            NativeExpr limit=expression();
+            parseRangeFor(item,itemName,std::move(first),std::move(limit));
+            return;
+        }
+        NativeExpr listExpression=std::move(first);
+        const bool nativeIntIteration=canonicalWord(listExpression.collectionElementType)=="int";
+        std::string list=valueOf(std::move(listExpression));
+        const bool colon=is(Kind::Colon);
+        const bool useNativeIntIteration=nativeIntIteration&&!current->locals.contains(itemName);
+        if(tryParseReleaseIntListSumFor(itemName,list,useNativeIntIteration))return;
+        const std::string iter=call(useNativeIntIteration?"pts_iter_begin_i64":"pts_iter_begin","i8* "+list);
+        const bool directNativeIntIteration=useNativeIntIteration&&releaseNativeIntLoopBodySafe(itemName);
+        const std::string itemSlot="%local"+std::to_string(current->local++);
+        current->allocas<<"  "<<itemSlot<<" = alloca "<<(useNativeIntIteration?"i64":"i8*")<<"\n";
+        const std::string envValueCacheSlot="%local"+std::to_string(current->local++);
+        current->allocas<<"  "<<envValueCacheSlot<<" = alloca i8*\n";
+        current->line("store i8* null, i8** "+envValueCacheSlot);
+        if(directNativeIntIteration) {
+            const std::string dataSlot="%local"+std::to_string(current->local++);
+            const std::string countSlot="%local"+std::to_string(current->local++);
+            const std::string startSlot="%local"+std::to_string(current->local++);
+            const std::string rangeSlot="%local"+std::to_string(current->local++);
+            const std::string fastSlot="%local"+std::to_string(current->local++);
+            const std::string indexSlot="%local"+std::to_string(current->local++);
+            const std::string hadItemSlot="%local"+std::to_string(current->local++);
+            current->allocas<<"  "<<dataSlot<<" = alloca i64*\n";
+            current->allocas<<"  "<<countSlot<<" = alloca i64\n";
+            current->allocas<<"  "<<startSlot<<" = alloca i64\n";
+            current->allocas<<"  "<<rangeSlot<<" = alloca i1\n";
+            current->allocas<<"  "<<fastSlot<<" = alloca i1\n";
+            current->allocas<<"  "<<indexSlot<<" = alloca i64\n";
+            current->allocas<<"  "<<hadItemSlot<<" = alloca i1\n";
+            const std::string fastView=current->temp();
+            current->line(fastView+" = call i1 @pts_list_i64_fast_view(i8* "+list+
+                ", i64** "+dataSlot+", i64* "+countSlot+", i64* "+startSlot+
+                ", i1* "+rangeSlot+")");
+            current->line("store i1 "+fastView+", i1* "+fastSlot);
+            current->line("store i64 0, i64* "+indexSlot);
+            current->line("store i1 false, i1* "+hadItemSlot);
+            const std::string cond=current->newLabel("for_direct_cond_");
+            const std::string fastCond=current->newLabel("for_direct_fast_cond_");
+            const std::string slowCond=current->newLabel("for_direct_slow_cond_");
+            const std::string fastValue=current->newLabel("for_direct_fast_value_");
+            const std::string rangeValue=current->newLabel("for_direct_range_value_");
+            const std::string arrayValue=current->newLabel("for_direct_array_value_");
+            const std::string body=current->newLabel("for_direct_body_");
+            const std::string end=current->newLabel("for_direct_end_");
+            const std::string publish=current->newLabel("for_direct_publish_");
+            const std::string finish=current->newLabel("for_direct_finish_");
+            current->branch(cond);
+            current->start(cond);
+            const std::string fastMode=current->temp();
+            current->line(fastMode+" = load i1, i1* "+fastSlot);
+            current->line("br i1 "+fastMode+", label %"+fastCond+", label %"+slowCond);
+            current->terminated=true;
+            current->start(fastCond);
+            const std::string index=current->temp();
+            current->line(index+" = load i64, i64* "+indexSlot);
+            const std::string count=current->temp();
+            current->line(count+" = load i64, i64* "+countSlot);
+            const std::string hasFast=current->temp();
+            current->line(hasFast+" = icmp slt i64 "+index+", "+count);
+            current->line("br i1 "+hasFast+", label %"+fastValue+", label %"+end);
+            current->terminated=true;
+            current->start(slowCond);
+            const std::string hasSlow=current->temp();
+            current->line(hasSlow+" = call i1 @pts_iter_next_env_i64(i8* "+iter+", i8* "+
+                current->env+", "+cstrArg(itemName)+", i8** "+envValueCacheSlot+
+                ", i64* "+itemSlot+")");
+            current->line("br i1 "+hasSlow+", label %"+body+", label %"+end);
+            current->terminated=true;
+            current->start(fastValue);
+            const std::string isRange=current->temp();
+            current->line(isRange+" = load i1, i1* "+rangeSlot);
+            current->line("br i1 "+isRange+", label %"+rangeValue+", label %"+arrayValue);
+            current->terminated=true;
+            current->start(rangeValue);
+            const std::string rangeStart=current->temp();
+            current->line(rangeStart+" = load i64, i64* "+startSlot);
+            const std::string rangeItem=current->temp();
+            current->line(rangeItem+" = add i64 "+rangeStart+", "+index);
+            current->line("store i64 "+rangeItem+", i64* "+itemSlot);
+            const std::string rangeNext=current->temp();
+            current->line(rangeNext+" = add i64 "+index+", 1");
+            current->line("store i64 "+rangeNext+", i64* "+indexSlot);
+            current->branch(body);
+            current->start(arrayValue);
+            const std::string data=current->temp();
+            current->line(data+" = load i64*, i64** "+dataSlot);
+            const std::string elementPointer=current->temp();
+            current->line(elementPointer+" = getelementptr i64, i64* "+data+", i64 "+index);
+            const std::string arrayItem=current->temp();
+            current->line(arrayItem+" = load i64, i64* "+elementPointer);
+            current->line("store i64 "+arrayItem+", i64* "+itemSlot);
+            const std::string arrayNext=current->temp();
+            current->line(arrayNext+" = add i64 "+index+", 1");
+            current->line("store i64 "+arrayNext+", i64* "+indexSlot);
+            current->branch(body);
+            current->start(body);
+            current->line("store i1 true, i1* "+hadItemSlot);
+            current->dynamicLocals.insert(itemName);
+            current->iterValueSlots.erase(itemName);
+            current->iterNativeIntSlots[itemName]=itemSlot;
+            current->iterNativeIntEnvCacheSlots[itemName]=envValueCacheSlot;
+            current->loops.push_back({end,cond,createLoopMetadata(),iter});
+            parseBody(colon);
+            current->branch(cond);
+            current->loops.pop_back();
+            current->iterNativeIntSlots.erase(itemName);
+            current->iterNativeIntEnvCacheSlots.erase(itemName);
+            current->start(end);
+            const std::string hadItem=current->temp();
+            current->line(hadItem+" = load i1, i1* "+hadItemSlot);
+            current->line("br i1 "+hadItem+", label %"+publish+", label %"+finish);
+            current->terminated=true;
+            current->start(publish);
+            const std::string finalItem=current->temp();
+            current->line(finalItem+" = load i64, i64* "+itemSlot);
+            current->line("call void @pts_iter_publish_i64(i8* "+current->env+", "+
+                cstrArg(itemName)+", i8** "+envValueCacheSlot+", i64 "+finalItem+")");
+            current->branch(finish);
+            current->start(finish);
+            current->line("call void @pts_iter_end(i8* "+iter+")");
+            current->releaseInt64StorageProofLocals.clear();
+            current->releaseZeroStartIntLocals.clear();
+            return;
+        }
+        const std::string cond=current->newLabel("for_cond_"), body=current->newLabel("for_body_"), end=current->newLabel("for_end_");
+        current->branch(cond);
+        current->start(cond);
+        const std::string has=current->temp();
+        std::string itemValue;
+        if(useNativeIntIteration)
+            current->line(has+" = call i1 @pts_iter_next_env_i64(i8* "+iter+", i8* "+current->env+", "+cstrArg(itemName)+", i8** "+envValueCacheSlot+", i64* "+itemSlot+")");
+        else {
+            itemValue=call("pts_iter_next_env","i8* "+iter+", i8* "+current->env+", "+cstrArg(itemName)+", i8** "+envValueCacheSlot);
+            current->line(has+" = icmp ne i8* "+itemValue+", null");
+        }
+        current->line("br i1 "+has+", label %"+body+", label %"+end);
+        current->terminated=true;
+        current->start(body);
+        current->dynamicLocals.insert(itemName);
+        if(useNativeIntIteration) {
+            current->iterValueSlots.erase(itemName);
+            current->iterNativeIntSlots[itemName]=itemSlot;
+            current->iterNativeIntEnvCacheSlots[itemName]=envValueCacheSlot;
+        } else {
+            current->line("store i8* "+itemValue+", i8** "+itemSlot);
+            current->iterNativeIntSlots.erase(itemName);
+            current->iterNativeIntEnvCacheSlots.erase(itemName);
+            current->iterValueSlots[itemName]=itemSlot;
+        }
+        current->loops.push_back({end,cond,createLoopMetadata(),iter});
+        parseBody(colon);
+        current->branch(cond);
+        current->loops.pop_back();
+        if(useNativeIntIteration) {
+            current->iterNativeIntSlots.erase(itemName);
+            current->iterNativeIntEnvCacheSlots.erase(itemName);
+        } else if(const auto slot=current->iterValueSlots.find(itemName);slot!=current->iterValueSlots.end()&&slot->second==itemSlot)
+            current->iterValueSlots.erase(slot);
+        current->start(end);
+        current->line("call void @pts_iter_end(i8* "+iter+")");
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
     }
-    void parseEach() { take();Token item=expectName("Dongu degiskeni bekleniyordu.");if(!matchWord("in"))throw CompileError(lineMessage(token().line,"'her' dongusunde 'icin' bekleniyordu."));std::string list=valueOf(expression());const std::string itemName=cppIdentifier(item.text);if(current->isConstLocal(itemName))throw CompileError(lineMessage(item.line,"Dongu degiskeni const yerel degiskeni golgeleyemez: "+itemName));std::string iter=call("pts_iter_begin","i8* "+list);std::string cond=current->newLabel("each_cond_"),body=current->newLabel("each_body_"),end=current->newLabel("each_end_");current->branch(cond);current->start(cond);std::string v=call("pts_iter_next","i8* "+iter);std::string has=current->temp();current->line(has+" = icmp ne i8* "+v+", null");current->line("br i1 "+has+", label %"+body+", label %"+end);current->terminated=true;current->start(body);envSet(current->env,itemName,v);current->dynamicLocals.insert(itemName);current->loops.push_back({end,cond,createLoopMetadata()});parseBody(false);current->branch(cond);current->loops.pop_back();current->start(end); }
-    void parseMainFlow() { take();addFunction(modulePrefix.empty()?"main":"main_flow",{},false,false); }
+    void parseEach() {
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
+        take();
+        Token item=expectName("Dongu degiskeni bekleniyordu.");
+        if(!matchWord("in")) throw CompileError(lineMessage(token().line,"'her' dongusunde 'icin' bekleniyordu."));
+        NativeExpr listExpression=expression();
+        const bool nativeIntIteration=canonicalWord(listExpression.collectionElementType)=="int";
+        std::string list=valueOf(std::move(listExpression));
+        const std::string itemName=cppIdentifier(item.text);
+        if(current->isConstLocal(itemName)) throw CompileError(lineMessage(item.line,"Dongu degiskeni const yerel degiskeni golgeleyemez: "+itemName));
+        const bool useNativeIntIteration=nativeIntIteration&&!current->locals.contains(itemName);
+        const std::string iter=call(useNativeIntIteration?"pts_iter_begin_i64":"pts_iter_begin","i8* "+list);
+        const std::string itemSlot="%local"+std::to_string(current->local++);
+        current->allocas<<"  "<<itemSlot<<" = alloca "<<(useNativeIntIteration?"i64":"i8*")<<"\n";
+        const std::string envValueCacheSlot="%local"+std::to_string(current->local++);
+        current->allocas<<"  "<<envValueCacheSlot<<" = alloca i8*\n";
+        current->line("store i8* null, i8** "+envValueCacheSlot);
+        const std::string cond=current->newLabel("each_cond_"), body=current->newLabel("each_body_"), end=current->newLabel("each_end_");
+        current->branch(cond);
+        current->start(cond);
+        const std::string has=current->temp();
+        std::string itemValue;
+        if(useNativeIntIteration)
+            current->line(has+" = call i1 @pts_iter_next_env_i64(i8* "+iter+", i8* "+current->env+", "+cstrArg(itemName)+", i8** "+envValueCacheSlot+", i64* "+itemSlot+")");
+        else {
+            itemValue=call("pts_iter_next_env","i8* "+iter+", i8* "+current->env+", "+cstrArg(itemName)+", i8** "+envValueCacheSlot);
+            current->line(has+" = icmp ne i8* "+itemValue+", null");
+        }
+        current->line("br i1 "+has+", label %"+body+", label %"+end);
+        current->terminated=true;
+        current->start(body);
+        current->dynamicLocals.insert(itemName);
+        if(useNativeIntIteration) {
+            current->iterValueSlots.erase(itemName);
+            current->iterNativeIntSlots[itemName]=itemSlot;
+            current->iterNativeIntEnvCacheSlots[itemName]=envValueCacheSlot;
+        } else {
+            current->line("store i8* "+itemValue+", i8** "+itemSlot);
+            current->iterNativeIntSlots.erase(itemName);
+            current->iterNativeIntEnvCacheSlots.erase(itemName);
+            current->iterValueSlots[itemName]=itemSlot;
+        }
+        current->loops.push_back({end,cond,createLoopMetadata(),iter});
+        parseBody(false);
+        current->branch(cond);
+        current->loops.pop_back();
+        if(useNativeIntIteration) {
+            current->iterNativeIntSlots.erase(itemName);
+            current->iterNativeIntEnvCacheSlots.erase(itemName);
+        } else if(const auto slot=current->iterValueSlots.find(itemName);slot!=current->iterValueSlots.end()&&slot->second==itemSlot)
+            current->iterValueSlots.erase(slot);
+        current->start(end);
+        current->line("call void @pts_iter_end(i8* "+iter+")");
+        current->releaseInt64StorageProofLocals.clear();
+        current->releaseZeroStartIntLocals.clear();
+    }    void parseMainFlow() { const Token name=take();addFunction(modulePrefix.empty()?"main":"main_flow",{},false,false,NativeType::Dynamic,64,false,name.line); }
+    static int compileTimeIntegerPrecedence(Kind kind) {
+        if(kind==Kind::Plus||kind==Kind::Minus)return 1;
+        if(kind==Kind::Star||kind==Kind::Slash||kind==Kind::Percent)return 2;
+        return 0;
+    }
+    static std::int64_t parseCompileTimeIntegerExpression(
+        const std::vector<Token>& tokens,std::size_t& cursor,int minPrecedence=1) {
+        const auto tokenAt=[&](std::size_t index)->const Token& {
+            return tokens[std::min(index,tokens.size()-1)];
+        };
+        const auto parsePrimary=[&]() -> std::int64_t {
+            const Token& current=tokenAt(cursor);
+            if(current.kind==Kind::Plus||current.kind==Kind::Minus) {
+                const bool negative=current.kind==Kind::Minus;
+                ++cursor;
+                const std::int64_t value=parseCompileTimeIntegerExpression(tokens,cursor,3);
+                if(negative&&value==std::numeric_limits<std::int64_t>::min())
+                    throw CompileError(lineMessage(current.line,"Derleme zamani tamsayi ifadesi tasiyor."));
+                return negative?-value:value;
+            }
+            if(current.kind==Kind::LParen) {
+                ++cursor;
+                const std::int64_t value=parseCompileTimeIntegerExpression(tokens,cursor);
+                if(tokenAt(cursor).kind!=Kind::RParen)
+                    throw CompileError(lineMessage(tokenAt(cursor).line,"Derleme zamani ifadesinde ')' bekleniyordu."));
+                ++cursor;
+                return value;
+            }
+            if(current.kind!=Kind::Number||current.text.find_first_of(".eE")!=std::string::npos)
+                throw CompileError(lineMessage(current.line,"Sabit dizi boyutu yalnizca tam sayi sabit ifadelerinden olusabilir."));
+            std::int64_t value=0;
+            const auto parsed=std::from_chars(current.text.data(),current.text.data()+current.text.size(),value,10);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=current.text.data()+current.text.size())
+                throw CompileError(lineMessage(current.line,"Derleme zamani tamsayi sabiti gecersiz veya tasiyor."));
+            ++cursor;
+            return value;
+        };
+        std::int64_t left=parsePrimary();
+        while(true) {
+            const Kind operation=tokenAt(cursor).kind;
+            const int precedence=compileTimeIntegerPrecedence(operation);
+            if(precedence<minPrecedence||precedence==0)break;
+            const Token operatorToken=tokenAt(cursor++);
+            const std::int64_t right=parseCompileTimeIntegerExpression(tokens,cursor,precedence+1);
+            std::int64_t result=0;
+            if(operation==Kind::Plus) {
+                if((right>0&&left>std::numeric_limits<std::int64_t>::max()-right)||
+                   (right<0&&left<std::numeric_limits<std::int64_t>::min()-right))
+                    throw CompileError(lineMessage(operatorToken.line,"Derleme zamani tamsayi ifadesi tasiyor."));
+                result=left+right;
+            } else if(operation==Kind::Minus) {
+                if((right<0&&left>std::numeric_limits<std::int64_t>::max()+right)||
+                   (right>0&&left<std::numeric_limits<std::int64_t>::min()+right))
+                    throw CompileError(lineMessage(operatorToken.line,"Derleme zamani tamsayi ifadesi tasiyor."));
+                result=left-right;
+            } else if(operation==Kind::Star) {
+                const auto max=std::numeric_limits<std::int64_t>::max();
+                const auto min=std::numeric_limits<std::int64_t>::min();
+                bool overflow=false;
+                if(left>0)overflow=right>0?left>max/right:right<min/left;
+                else if(left<0)overflow=right>0?left<min/right:(right<0&&right<max/left);
+                if(overflow)throw CompileError(lineMessage(operatorToken.line,"Derleme zamani tamsayi ifadesi tasiyor."));
+                result=left*right;
+            } else {
+                if(right==0)
+                    throw CompileError(lineMessage(operatorToken.line,"Derleme zamani tamsayi ifadesinde sifira bolme."));
+                if(left==std::numeric_limits<std::int64_t>::min()&&right==-1)
+                    throw CompileError(lineMessage(operatorToken.line,"Derleme zamani tamsayi ifadesi tasiyor."));
+                result=operation==Kind::Slash?left/right:left%right;
+            }
+            left=result;
+        }
+        return left;
+    }
     void parseDeclaration() {
         const bool isConst=matchWord("const");
         const std::string declaredType=parseType();
         const std::optional<NativeFunctionSignature> declaredFunctionSignature=parsedFunctionTypeSignature;
         std::optional<std::size_t> fixedArrayLength;
         if(match(Kind::LBracket)) {
-            const Token length=take();
-            if(length.kind!=Kind::Number||length.text.find('.')!=std::string::npos)
-                throw CompileError(lineMessage(length.line,"Sabit dizi boyutu pozitif ve derleme zamaninda bilinen bir tam sayi olmali."));
-            try {
-                std::size_t consumed=0;
-                const unsigned long long parsed=std::stoull(length.text,&consumed,10);
-                if(consumed!=length.text.size()||parsed==0||parsed>8192)
-                    throw CompileError(lineMessage(length.line,"Sabit dizi boyutu 1 ile 8192 arasinda olmali."));
-                fixedArrayLength=static_cast<std::size_t>(parsed);
-            } catch(const CompileError&) { throw; }
-              catch(...) { throw CompileError(lineMessage(length.line,"Sabit dizi boyutu gecersiz.")); }
+            const Token length=token();
+            std::size_t cursor=pos;
+            const std::int64_t parsed=parseCompileTimeIntegerExpression(tokens,cursor);
+            if(cursor>=tokens.size()||tokens[cursor].kind!=Kind::RBracket) {
+                const int errorLine=cursor<tokens.size()?tokens[cursor].line:length.line;
+                throw CompileError(lineMessage(errorLine,"Sabit dizi boyutunda beklenmeyen ifade."));
+            }
+            pos=cursor;
+            if(parsed<=0||parsed>8192)
+                throw CompileError(lineMessage(length.line,"Sabit dizi boyutu 1 ile 8192 arasinda olmali."));
+            fixedArrayLength=static_cast<std::size_t>(parsed);
             expect(Kind::RBracket,"Sabit dizi boyutundan sonra ']' bekleniyordu.");
         }
         Token name=expectName("Degisken adi bekleniyordu.");
@@ -2339,7 +4491,14 @@ class NativeIRParser {
             const std::string elementLLVM=llvmType(elementType,bits);
             const std::string arrayLLVM="["+std::to_string(*fixedArrayLength)+" x "+elementLLVM+"]";
             const std::string slot="%local"+std::to_string(current->local++);
-            current->allocas<<"  "<<slot<<" = alloca "<<arrayLLVM<<'\n';
+            const std::size_t elementBytes=elementType==NativeType::Bool?1:
+                elementType==NativeType::Float?(elementLLVM=="float"?4u:8u):
+                std::max<std::size_t>(1,static_cast<std::size_t>((bits+7)/8));
+            const bool cacheAlign=releaseOptimizations&&
+                *fixedArrayLength>=((64+elementBytes-1)/elementBytes);
+            current->allocas<<"  "<<slot<<" = alloca "<<arrayLLVM;
+            if(cacheAlign)current->allocas<<", align 64";
+            current->allocas<<'\n';
             if(hasInitializer) {
                 for(std::size_t i=0;i<elements.size();++i) {
                     const std::string pointer=current->temp();
@@ -2395,6 +4554,13 @@ class NativeIRParser {
         if(isConst&&!hasInitial)
             throw CompileError(lineMessage(name.line,"const degisken ilk degerle baslatilmalidir."));
         NativeType type=valueType(declaredType);
+        std::string resolvedClassType=declaredType;
+        if(!modulePrefix.empty()&&classNames.contains(modulePrefix+"."+resolvedClassType))
+            resolvedClassType=modulePrefix+"."+resolvedClassType;
+        const bool declaredClassType=classNames.contains(resolvedClassType);
+        if(declaredClassType&&hasInitial&&!initial.staticClass.empty()&&
+           initial.staticClass!=resolvedClassType)
+            throw CompileError(lineMessage(name.line,"Sinif degiskeni turu ile ilk degerinin sinifi uyusmuyor."));
         const auto declaredInteger=integerTypeInfo(declaredType);
         int bits=declaredInteger.valid?declaredInteger.bits:64;
         bool isUnsigned=declaredInteger.valid&&declaredInteger.isUnsigned;
@@ -2436,7 +4602,9 @@ class NativeIRParser {
             const std::string slot=current->addLocal(variable,type,bits,isUnsigned,llvmTypeName);
             const std::string value=hasInitial?convertValue(initial,type,bits,isUnsigned):(type==NativeType::Int?"0":type==NativeType::Float?"0.0":"false");
             current->line("store "+llvmTypeName+" "+value+", "+llvmTypeName+"* "+slot);
-        } else if(type==NativeType::Dynamic && current!=&initFunction && hasInitial && !initial.staticClass.empty()) {
+        } else if(type==NativeType::Dynamic && current!=&initFunction && hasInitial && !initial.staticClass.empty() &&
+                  (!declaredClassType||initial.staticClass==resolvedClassType)) {
+            // Keep both `auto x = Type()` and `Type x = Type()` on the cached native-data path.
             const std::string value=valueOf(initial);
             const std::string dataSlot=current->addPointerDataLocal(variable);
             const std::string data=scalarCall("i8*","pts_native_data","i8* "+value);
@@ -2450,36 +4618,94 @@ class NativeIRParser {
             } else value=hasInitial?valueOf(initial):call("pts_null","");
             envSet(current->env,variable,value);
         }
+        if(type==NativeType::Dynamic&&hasInitial&&valueType(initial.collectionElementType)==NativeType::Int)
+            cacheListValueSlot(variable,current->env);
         if(hasInitial&&!initial.staticClass.empty())current->staticObjectTypes[variable]=initial.staticClass;
         else current->staticObjectTypes.erase(variable);
-        if(current==&initFunction&&isConst) {
-            globalConstNames.insert(variable);
+        if(current==&initFunction) {
             globalNames.insert(variable);
-        } else if(current!=&initFunction&&isConst)current->constBindings.insert(variable);
+            if(isConst)globalConstNames.insert(variable);
+        } else if(isConst)current->constBindings.insert(variable);
         if(type==NativeType::Dynamic)current->dynamicLocals.insert(variable);
         else current->dynamicLocals.erase(variable);
+        current->releaseInt64StorageProofLocals.erase(variable);
+        if(type==NativeType::Dynamic&&hasInitial&&initial.nativeInt64StorageCreated)
+            current->releaseInt64StorageProofLocals.insert(variable);
+        current->releaseZeroStartIntLocals.erase(variable);
+        if(type==NativeType::Int&&bits==64&&!isUnsigned&&hasInitial&&
+           initial.kind==NativeExpr::Kind::Value&&initial.value=="0")
+            current->releaseZeroStartIntLocals.insert(variable);
+        if(hasInitial&&!initial.collectionElementType.empty())current->listElementTypes[variable]=initial.collectionElementType;
+        else current->listElementTypes.erase(variable);
         endLine();
     }
     void parseSimple() {
         if(startsDeclaration()){parseDeclaration();return;}
+        if(matchWord("throw")||matchWord("raise")) {
+            if(is(Kind::Newline)||is(Kind::Dedent)||is(Kind::End))
+                throw CompileError(lineMessage(token().line,"throw/raise sonrasinda bir hata degeri bekleniyordu."));
+            const std::string value=valueOf(expression());
+            if(current->exceptionTargets.empty()) {
+                callVoid("pts_exception_set","i8* "+value);
+                for(auto loop=current->loops.rbegin();loop!=current->loops.rend();++loop)
+                    if(!loop->iteratorHandle.empty())
+                        current->line("call void @pts_iter_end(i8* "+loop->iteratorHandle+")");
+                const std::string returnType=llvmType(current->returnType,current->returnBits);
+                const std::string emptyValue=current->returnType==NativeType::Int?"0":
+                    current->returnType==NativeType::Float?"0.0":
+                    current->returnType==NativeType::Bool?"false":"null";
+                current->line("ret "+returnType+" "+emptyValue);
+                current->terminated=true;
+            } else {
+                const auto& target=current->exceptionTargets.back();
+                current->line("store i8* "+value+", i8** "+target.errorSlot);
+                for(std::size_t i=current->loops.size();i>target.loopDepth;--i) {
+                    const auto& loop=current->loops[i-1];
+                    if(!loop.iteratorHandle.empty())
+                        current->line("call void @pts_iter_end(i8* "+loop.iteratorHandle+")");
+                }
+                current->branch(target.catchLabel);
+            }
+            endLine();
+            return;
+        }
         if(matchWord("break")){if(current->loops.empty())throw CompileError(lineMessage(token().line,"break dongu icinde olmali."));current->branch(current->loops.back().breakLabel);endLine();return;}
         if(matchWord("continue")){if(current->loops.empty())throw CompileError(lineMessage(token().line,"continue dongu icinde olmali."));current->branch(current->loops.back().continueLabel);endLine();return;}
         if(matchWord("return")){
+            const bool hasActiveIterators=std::any_of(current->loops.begin(),current->loops.end(),
+                [](const FunctionContext::LoopTarget& loop){return !loop.iteratorHandle.empty();});
             if(current->directNative) {
                 const std::string type=llvmType(current->returnType,current->returnBits);
                 const bool hasValue=!is(Kind::Newline)&&!is(Kind::Dedent)&&!is(Kind::End);
                 const std::string result=hasValue
-                    ? convertValue(expression(),current->returnType,current->returnBits,current->returnUnsigned)
-                    : current->returnType==NativeType::Int?"0":current->returnType==NativeType::Float?"0.0":"false";
-                current->line("ret "+type+" "+result);
+                    ? (current->returnType==NativeType::Dynamic?valueOf(expression()):
+                        convertValue(expression(),current->returnType,current->returnBits,current->returnUnsigned))
+                    : current->returnType==NativeType::Int?"0":current->returnType==NativeType::Float?"0.0":
+                        current->returnType==NativeType::Bool?"false":"null";
+                if(current->returnType==NativeType::Dynamic&&hasValue&&hasActiveIterators) {
+                    const std::string owned=call("pts_box_copy","i8* "+result);
+                    for(auto loop=current->loops.rbegin();loop!=current->loops.rend();++loop)
+                        if(!loop->iteratorHandle.empty())
+                            current->line("call void @pts_iter_end(i8* "+loop->iteratorHandle+")");
+                    current->line("ret "+type+" "+owned);
+                } else {
+                    for(auto loop=current->loops.rbegin();loop!=current->loops.rend();++loop)
+                        if(!loop->iteratorHandle.empty())
+                            current->line("call void @pts_iter_end(i8* "+loop->iteratorHandle+")");
+                    current->line("ret "+type+" "+result);
+                }
             } else {
                 std::string result="null";
                 const bool hasValue=!is(Kind::Newline)&&!is(Kind::Dedent)&&!is(Kind::End);
                 if(hasValue)result=valueOf(expression());
+                if(hasValue&&hasActiveIterators)result=call("pts_box_copy","i8* "+result);
                 if(!current->pinnedBoxSlots.empty()) {
                     if(hasValue)result=call("pts_box_copy","i8* "+result);
                     current->releasePinnedBoxes();
                 }
+                for(auto loop=current->loops.rbegin();loop!=current->loops.rend();++loop)
+                    if(!loop->iteratorHandle.empty())
+                        current->line("call void @pts_iter_end(i8* "+loop->iteratorHandle+")");
                 current->line("ret i8* "+result);
             }
             current->terminated=true;endLine();return;
@@ -2518,6 +4744,8 @@ class NativeIRParser {
         if(!assign.empty()){
             const auto lhsKind=lhs.kind;const std::string lhsName=lhs.name,lhsOwner=lhs.owner;const int lhsFieldIndex=lhs.fieldIndex;NativeExpr rhsExpr=materialize(expression());
             if(lhsKind==NativeExpr::Kind::Variable) {
+                current->releaseInt64StorageProofLocals.erase(lhsName);
+                current->releaseZeroStartIntLocals.erase(lhsName);
                 auto nativeDataLocal=current->nativeObjectDataLocals.find(lhsName);
                 if(nativeDataLocal!=current->nativeObjectDataLocals.end() && assign=="=") {
                     const std::string value=valueOf(rhsExpr);
@@ -2591,6 +4819,17 @@ class NativeIRParser {
                         current->line("call void @pts_box_unpin(i8* "+previous+")");
                     }
                     current->line("store "+type+" "+value+", "+type+"* "+local->second.slot);
+                } else if(const auto iterIntSlot=current->iterNativeIntSlots.find(lhsName);iterIntSlot!=current->iterNativeIntSlots.end()) {
+                    NativeExpr assigned=std::move(rhsExpr);
+                    if(assign!="=")assigned=binaryValue(assign,NativeExpr{NativeExpr::Kind::Variable,{},lhsName,{}},std::move(assigned));
+                    const std::string value=convertValue(std::move(assigned),NativeType::Int,64,false);
+                    current->line("store i64 "+value+", i64* "+iterIntSlot->second);
+                    const std::string boxed=call("pts_int","i64 "+value);
+                    const auto envCacheSlot=current->iterNativeIntEnvCacheSlots.find(lhsName);
+                    if(envCacheSlot!=current->iterNativeIntEnvCacheSlots.end())
+                        callVoid("pts_env_set_iter_slot","i8* "+current->env+", "+cstrArg(lhsName)+", i8* "+boxed+", i8** "+envCacheSlot->second);
+                    else
+                        callVoid("pts_env_set","i8* "+current->env+", "+cstrArg(lhsName)+", i8* "+boxed);
                 } else if(current!=&initFunction && assign=="=" && rhsExpr.kind==NativeExpr::Kind::Value && rhsExpr.type!=NativeType::Dynamic) {
                     const NativeType type=rhsExpr.type;const std::string llvmTypeName=llvmType(type,rhsExpr.bits);const std::string slot=current->addLocal(lhsName,type,rhsExpr.bits,rhsExpr.isUnsigned,llvmTypeName);
                     current->line("store "+llvmTypeName+" "+rhsExpr.value+", "+llvmTypeName+"* "+slot);
@@ -2598,6 +4837,11 @@ class NativeIRParser {
                     std::string rhs=valueOf(rhsExpr);
                     if(assign!="="){std::string old=valueOf(lhs);rhs=call("pts_binary",cstrArg(assign)+", i8* "+old+", i8* "+rhs);}
                     envSet(current->env,lhsName,rhs);
+                    if(current==&initFunction)globalNames.insert(lhsName);
+                    if(assign=="="&&valueType(rhsExpr.collectionElementType)==NativeType::Int)
+                        cacheListValueSlot(lhsName,current->env);
+                    if(assign=="="&&!rhsExpr.collectionElementType.empty())current->listElementTypes[lhsName]=rhsExpr.collectionElementType;
+                    else current->listElementTypes.erase(lhsName);
                     current->dynamicLocals.insert(lhsName);
                 }
                 if(assign=="="&&!rhsExpr.staticClass.empty())current->staticObjectTypes[lhsName]=rhsExpr.staticClass;
@@ -2639,26 +4883,31 @@ class NativeIRParser {
         endLine();
     }
     void statement() {
-        if(word("import")){parseImport();return;}if(word("configure")){parseConfigure();return;}if(word("class")){parseClass();return;}if(word("struct")){parseStruct();return;}if(word("process")){parseProcess();return;}if(word("action")){parseAction();return;}if(word("fn")){parseFunction();return;}if(word("main_flow")){parseMainFlow();return;}if(word("if")){parseIf();return;}if(word("while")){parseWhile();return;}if(word("for")){parseFor();return;}if(word("each")){parseEach();return;}parseSimple();
+        current->sourceLine=token().line;
+        if(word("import")){parseImport();return;}if(word("configure")){parseConfigure();return;}if(word("class")){parseClass();return;}if(word("struct")){parseStruct();return;}if(word("process")){parseProcess();return;}if(word("action")){parseAction();return;}if(word("fn")){parseFunction();return;}if(word("main_flow")){parseMainFlow();return;}if(word("if")){parseIf();return;}if(word("match")||word("switch")){parseMatch();return;}if(word("try")){parseTry();return;}if(word("while")){parseWhile();return;}if(word("for")){parseFor();return;}if(word("each")){parseEach();return;}parseSimple();
     }
     static const char* declarations() {
         return R"IR(declare void @pts_bootstrap()
-declare i8* @pts_global_env()
 declare i8* @pts_env_create(i8*, i8*)
+declare i8* @pts_global_env()
 declare void @pts_env_set(i8*, i8*, i8*)
+declare void @pts_env_set_iter_slot(i8*, i8*, i8*, i8**)
 declare i8* @pts_env_get(i8*, i8*)
+declare i8* @pts_env_value_slot(i8*, i8*)
+declare i8* @pts_env_list_value(i8*, i8*)
 declare i8* @pts_arg(i8**, i32)
 declare void @pts_box_pin(i8*)
 declare void @pts_box_unpin(i8*)
+declare void @pts_env_destroy(i8*) nounwind
 declare i8* @pts_box_copy(i8*)
-declare i64 @pts_as_int(i8*)
-declare i64 @pts_as_uint(i8*)
-declare double @pts_as_float(i8*)
-declare i1 @pts_as_bool(i8*)
-declare i64 @pts_int_div(i64, i64)
-declare i64 @pts_int_mod(i64, i64)
-declare i64 @pts_uint_div(i64, i64)
-declare i64 @pts_uint_mod(i64, i64)
+declare i64 @pts_as_int(i8*) nounwind readonly willreturn
+declare i64 @pts_as_uint(i8*) nounwind readonly willreturn
+declare double @pts_as_float(i8*) nounwind readonly willreturn
+declare i1 @pts_as_bool(i8*) nounwind readonly willreturn
+declare i64 @pts_int_div(i64, i64) nounwind readonly willreturn
+declare i64 @pts_int_mod(i64, i64) nounwind readonly willreturn
+declare i64 @pts_uint_div(i64, i64) nounwind readonly willreturn
+declare i64 @pts_uint_mod(i64, i64) nounwind readonly willreturn
 declare i8* @pts_null()
 declare i8* @pts_int(i64)
 declare i8* @pts_uint(i64)
@@ -2667,11 +4916,11 @@ declare i8* @pts_bool(i1)
 declare i8* @pts_string(i8*)
 declare i8* @pts_color(i8*)
 declare i8* @pts_color_call(i8*, i8**, i32)
-declare i64 @pts_color_count()
+declare i64 @pts_color_count() nounwind readonly willreturn
 declare i64 @pts_color_generated_count()
 declare i8* @pts_binary(i8*, i8*, i8*)
 declare i8* @pts_unary(i8*, i8*)
-declare i1 @pts_truthy(i8*)
+declare i1 @pts_truthy(i8*) nounwind readonly willreturn
 declare i8* @pts_to_string(i8*)
 declare i8* @pts_get_member(i8*, i8*)
 declare void @pts_set_member(i8*, i8*, i8*)
@@ -2686,17 +4935,34 @@ declare void @pts_set_member_u64(i8*, i64, i64)
 declare void @pts_set_member_f64(i8*, i64, double)
 declare void @pts_set_member_bool(i8*, i64, i1)
 declare i8* @pts_list_new(i1)
+declare i8* @pts_list_new_i64(i1)
+declare void @pts_list_add_i64(i8*, i64)
+declare void @pts_list_add_i64_slot(i8*, i64)
+declare i64 @pts_list_add_i64_range_slot(i8*, i64, i64)
+declare i64* @pts_list_i64_append_prepare_slot(i8*, i64, i64)
+declare i64 @pts_list_size_i64_slot(i8*)
+declare i1 @pts_list_i64_fast_view(i8*, i64**, i64*, i64*, i1*)
 declare i8* @pts_index_get(i8*, i8*)
 declare void @pts_index_set(i8*, i8*, i8*)
 declare void @pts_array_bounds_fail(i64, i64) noreturn
 declare i8* @pts_iter_begin(i8*)
+declare i8* @pts_iter_begin_i64(i8*)
+declare void @pts_iter_end(i8*)
 declare i8* @pts_iter_next(i8*)
+declare i8* @pts_iter_next_env(i8*, i8*, i8*, i8**)
+declare i1 @pts_iter_next_env_i64(i8*, i8*, i8*, i8**, i64*)
+declare void @pts_iter_publish_i64(i8*, i8*, i8**, i64)
+declare i64 @pts_list_sum_i64_slot(i8*, i8*, i8*, i8**)
 declare void @pts_register_function(i8*, i8*)
 declare void @pts_register_class(i8*)
 declare void @pts_class_field(i8*, i8*, i8*, i32, i1, i32)
-declare i8* @pts_native_data(i8*)
+declare i8* @pts_native_data(i8*) nounwind readonly willreturn
 declare void @pts_register_method(i8*, i8*, i8*)
 declare i8* @pts_make(i8*, i8**, i32)
+declare i32 @pts_main_exit_code(i8*)
+declare void @pts_exception_set(i8*)
+declare i1 @pts_exception_pending()
+declare i8* @pts_exception_take()
 declare i8* @pts_call_global(i8*, i8*, i8**, i32)
 declare i8* @pts_call_method(i8*, i8*, i8**, i32)
 declare i8* @pts_engine_call(i8*, i8**, i32)
@@ -2732,9 +4998,20 @@ declare void @pts_print(i8**, i32)
 )IR";
     }
 public:
-    NativeIRParser(std::vector<Token> input, fs::path path, bool releaseMode) : tokens(std::move(input)), sourcePath(std::move(path)), releaseOverflowUndefined(releaseMode) {
+    NativeIRParser(std::vector<Token> input, fs::path path, bool releaseMode, bool debugMode, bool testExecutionMode)
+        : tokens(std::move(input)), sourcePath(path), primarySourcePath(std::move(path)),
+          releaseOverflowUndefined(releaseMode), debugInfoEnabled(debugMode), testMode(testExecutionMode) {
         releaseOptimizations = releaseMode;
         current=&initFunction;initFunction.start("entry");initFunction.env="%global";
+        if(debugInfoEnabled) {
+            primaryDebugFileId=debugFile(primarySourcePath);
+            debugCompileUnitId=nextDebugMetadataId++;
+            debugMetadata<<'!'<<debugCompileUnitId
+                <<" = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !"
+                <<primaryDebugFileId
+                <<", producer: \"PRCYTERAS\", isOptimized: "<<(releaseMode?"true":"false")
+                <<", runtimeVersion: 0, emissionKind: FullDebug)\n";
+        }
     }
     std::string createLoopMetadata() {
         if (!releaseOptimizations) return {};
@@ -2749,7 +5026,8 @@ public:
     const std::unordered_set<std::string>& usedStandardLibraryModules() const {
         return usedStdlibModules;
     }
-    std::string parse(bool windowed) {
+    std::string parse(bool windowed, const std::string& targetTriple = "x86_64-w64-windows-gnu") {
+        supportsReleaseRangeFusion=targetTriple!="aarch64-linux-android";
         preloadConfiguredScalars();
         while(!is(Kind::End)){skipLines();if(is(Kind::End))break;if(is(Kind::Indent)||is(Kind::Dedent))throw CompileError(lineMessage(token().line,"Beklenmeyen girinti."));statement();}
         if(!mainSymbol.empty()){}
@@ -2761,7 +5039,7 @@ public:
             const size_t firstLine=initBody.find('\n');
             if(firstLine!=std::string::npos)initBody.insert(firstLine+1,"  %global = call i8* @pts_global_env()\n");
         }
-        std::ostringstream out;out<<"target triple = \"x86_64-w64-windows-gnu\"\n"<<declarations()<<'\n'<<strings.str()<<'\n';
+        std::ostringstream out;out<<"target triple = \""<<targetTriple<<"\"\n"<<declarations()<<'\n'<<strings.str()<<'\n';
         for(const auto& f:registrations.str())(void)f;
         out<<functionsIR.str();
         out<<"define internal void @pts_init() {\n"<<initBody;
@@ -2769,26 +5047,433 @@ public:
         if(!mainSymbol.empty()) {
             if(mainNeedsEnvironment)out<<"  %main_env = call i8* @pts_global_env()\n  %main_result = call i8* @"<<mainSymbol<<"(i8* %main_env, i8** null, i32 0)\n";
             else out<<"  %main_result = call i8* @"<<mainSymbol<<"(i8* null, i8** null, i32 0)\n";
+            if(testMode)out<<"  %main_status = call i32 @pts_main_exit_code(i8* %main_result)\n  ret i32 %main_status\n}\n";
+            else out<<"  ret i32 0\n}\n";
+        } else {
+            out<<"  ret i32 0\n}\n";
         }
-        out<<"  ret i32 0\n}\n";
         if(windowed) out<<"define i32 @WinMain(i8* %instance, i8* %previous, i8* %command, i32 %show) {\nentry:\n  %result = call i32 @main()\n  ret i32 %result\n}\n";
         out << loopMetadata.str();
+        if(debugInfoEnabled) {
+            const int dwarfFlag=nextDebugMetadataId++;
+            const int versionFlag=nextDebugMetadataId++;
+            out<<"!llvm.dbg.cu = !{!"<<debugCompileUnitId<<"}\n"
+               <<"!llvm.module.flags = !{!"<<dwarfFlag<<", !"<<versionFlag<<"}\n"
+               <<'!'<<dwarfFlag<<" = !{i32 2, !\"Dwarf Version\", i32 4}\n"
+               <<'!'<<versionFlag<<" = !{i32 2, !\"Debug Info Version\", i32 3}\n"
+               <<debugMetadata.str();
+        }
         return out.str();
     }
 };
+
+static std::string jsonEscape(const std::string& value) {
+    std::ostringstream result;
+    for (unsigned char ch : value) {
+        switch (ch) {
+        case '"': result << "\\\""; break;
+        case '\\': result << "\\\\"; break;
+        case '\b': result << "\\b"; break;
+        case '\f': result << "\\f"; break;
+        case '\n': result << "\\n"; break;
+        case '\r': result << "\\r"; break;
+        case '\t': result << "\\t"; break;
+        default:
+            if (ch < 0x20) {
+                static constexpr char hex[] = "0123456789abcdef";
+                result << "\\u00" << hex[ch >> 4] << hex[ch & 0x0f];
+            } else result << static_cast<char>(ch);
+        }
+    }
+    return result.str();
+}
+
+static void appendUtf8(std::string& output, std::uint32_t codepoint) {
+    if (codepoint <= 0x7f) output.push_back(static_cast<char>(codepoint));
+    else if (codepoint <= 0x7ff) {
+        output.push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
+        output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+    } else if (codepoint <= 0xffff) {
+        output.push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
+        output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+    } else {
+        output.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
+        output.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+        output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+    }
+}
+
+static std::optional<std::string> jsonStringField(const std::string& json, const std::string& key,
+    std::size_t searchFrom = 0) {
+    const std::string quotedKey = "\"" + key + "\"";
+    const std::size_t keyPosition = json.find(quotedKey, searchFrom);
+    if (keyPosition == std::string::npos) return std::nullopt;
+    const std::size_t colon = json.find(':', keyPosition + quotedKey.size());
+    if (colon == std::string::npos) return std::nullopt;
+    std::size_t position = colon + 1;
+    while (position < json.size() && std::isspace(static_cast<unsigned char>(json[position]))) ++position;
+    if (position == json.size() || json[position++] != '"') return std::nullopt;
+    std::string value;
+    while (position < json.size()) {
+        const char ch = json[position++];
+        if (ch == '"') return value;
+        if (ch != '\\') {
+            value.push_back(ch);
+            continue;
+        }
+        if (position == json.size()) return std::nullopt;
+        const char escaped = json[position++];
+        switch (escaped) {
+        case '"': value.push_back('"'); break;
+        case '\\': value.push_back('\\'); break;
+        case '/': value.push_back('/'); break;
+        case 'b': value.push_back('\b'); break;
+        case 'f': value.push_back('\f'); break;
+        case 'n': value.push_back('\n'); break;
+        case 'r': value.push_back('\r'); break;
+        case 't': value.push_back('\t'); break;
+        case 'u': {
+            if (position + 4 > json.size()) return std::nullopt;
+            std::uint32_t codepoint = 0;
+            for (int digit = 0; digit < 4; ++digit) {
+                const char hex = json[position++];
+                codepoint <<= 4;
+                if (hex >= '0' && hex <= '9') codepoint |= static_cast<std::uint32_t>(hex - '0');
+                else if (hex >= 'a' && hex <= 'f') codepoint |= static_cast<std::uint32_t>(hex - 'a' + 10);
+                else if (hex >= 'A' && hex <= 'F') codepoint |= static_cast<std::uint32_t>(hex - 'A' + 10);
+                else return std::nullopt;
+            }
+            appendUtf8(value, codepoint);
+            break;
+        }
+        default: return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+static std::optional<std::string> jsonRawField(const std::string& json, const std::string& key) {
+    const std::string quotedKey = "\"" + key + "\"";
+    const std::size_t keyPosition = json.find(quotedKey);
+    if (keyPosition == std::string::npos) return std::nullopt;
+    const std::size_t colon = json.find(':', keyPosition + quotedKey.size());
+    if (colon == std::string::npos) return std::nullopt;
+    std::size_t begin = colon + 1;
+    while (begin < json.size() && std::isspace(static_cast<unsigned char>(json[begin]))) ++begin;
+    if (begin == json.size()) return std::nullopt;
+    std::size_t end = begin;
+    if (json[begin] == '"') {
+        ++end;
+        bool escaped = false;
+        for (; end < json.size(); ++end) {
+            if (!escaped && json[end] == '"') { ++end; break; }
+            if (!escaped && json[end] == '\\') escaped = true;
+            else escaped = false;
+        }
+    } else {
+        while (end < json.size() && json[end] != ',' && json[end] != '}' &&
+            !std::isspace(static_cast<unsigned char>(json[end]))) ++end;
+    }
+    return json.substr(begin, end - begin);
+}
+
+static fs::path documentPathFromUri(const std::string& uri) {
+    if (!uri.starts_with("file:///"))
+        throw std::runtime_error("LSP currently supports file:// document URIs only.");
+    std::string decoded = uri.substr(8);
+    std::string path;
+    path.reserve(decoded.size());
+    for (std::size_t i = 0; i < decoded.size(); ++i) {
+        if (decoded[i] == '%' && i + 2 < decoded.size()) {
+            const auto nibble = [](char hex) -> int {
+                if (hex >= '0' && hex <= '9') return hex - '0';
+                if (hex >= 'a' && hex <= 'f') return hex - 'a' + 10;
+                if (hex >= 'A' && hex <= 'F') return hex - 'A' + 10;
+                return -1;
+            };
+            const int high = nibble(decoded[i + 1]);
+            const int low = nibble(decoded[i + 2]);
+            if (high >= 0 && low >= 0) {
+                path.push_back(static_cast<char>((high << 4) | low));
+                i += 2;
+                continue;
+            }
+        }
+        path.push_back(decoded[i]);
+    }
+    std::replace(path.begin(), path.end(), '/', '\\');
+    std::u8string utf8Path;
+    utf8Path.reserve(path.size());
+    for (unsigned char ch : path) utf8Path.push_back(static_cast<char8_t>(ch));
+    return fs::path(utf8Path);
+}
+
+static void writeLspMessage(const std::string& payload) {
+    std::cout << "Content-Length: " << payload.size() << "\r\n\r\n" << payload;
+    std::cout.flush();
+}
+
+static std::string compileDiagnostics(const fs::path& path, const std::string& source) {
+    std::ostringstream ignoredWarnings;
+    std::streambuf* previousErrorBuffer = std::cerr.rdbuf(ignoredWarnings.rdbuf());
+    std::string diagnostic;
+    try {
+        std::vector<Token> tokens = Lexer(source).scan();
+        scanForMaliciousCode(tokens);
+        NativeIRParser parser(std::move(tokens), path, false, false, false);
+        (void)parser.parse(false);
+    } catch (const std::exception& error) {
+        std::string message = error.what();
+        int line = 1;
+        const std::size_t prefix = message.find("Satir ");
+        if (prefix != std::string::npos) {
+            const std::size_t numberStart = prefix + 6;
+            const std::size_t colon = message.find(':', numberStart);
+            if (colon != std::string::npos) {
+                try { line = std::max(1, std::stoi(message.substr(numberStart, colon - numberStart))); }
+                catch (...) { line = 1; }
+                message = message.substr(colon + 1);
+                while (!message.empty() && message.front() == ' ') message.erase(message.begin());
+            }
+        }
+        diagnostic = "[{\"range\":{\"start\":{\"line\":" + std::to_string(line - 1) +
+            ",\"character\":0},\"end\":{\"line\":" + std::to_string(line - 1) +
+            ",\"character\":1}},\"severity\":1,\"source\":\"pts\",\"message\":\"" +
+            jsonEscape(message) + "\"}]";
+    }
+    std::cerr.rdbuf(previousErrorBuffer);
+    return diagnostic.empty() ? "[]" : diagnostic;
+}
+
+static std::string hoverForWord(const std::string& word) {
+    static const std::unordered_map<std::string, std::string> help = {
+        {"fn","Declares a function or method. Parameters may use `name: type` or `type name`."},
+        {"class","Declares a reference-type class. Instances use shared strong ownership."},
+        {"struct","Declares a value struct with numeric and boolean fields."},
+        {"for","Iterates over a list or a half-open integer range such as `0..10`."},
+        {"match","Selects a `case` arm, with an optional final `default` arm."},
+        {"try","Begins a block whose explicit PTS `throw`/`raise` values can be caught."},
+        {"throw","Raises an explicit PTS error value; it propagates to the nearest surrounding catch."},
+        {"int","Signed 64-bit integer. Fixed widths from 4 through 64 bits are also supported."},
+        {"double","64-bit floating-point value."},
+        {"string","UTF-8 string value."},
+        {"auto","Infers a local's representation from its initializer."},
+        {"List","Resizable list. Copies of list values share the same underlying collection."},
+        {"Engine","Built-in namespace for 2D input and drawing."},
+        {"Engine3D","Built-in namespace for Direct3D 11 3D rendering."},
+        {"File","Built-in namespace for filesystem operations."},
+        {"Math","Built-in namespace for mathematical functions."},
+        {"Json","Built-in JSON parser and serializer namespace."},
+        {"UnitTest","Built-in test assertions and test summary namespace."}
+    };
+    const auto found = help.find(word);
+    if (found == help.end()) return {};
+    return "{\"contents\":{\"kind\":\"markdown\",\"value\":\"**`" + jsonEscape(word) +
+        "`**\\n\\n" + jsonEscape(found->second) + "\"}}";
+}
+
+static bool runLanguageServer() {
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    struct Document {
+        fs::path path;
+        std::string text;
+    };
+    std::unordered_map<std::string, Document> documents;
+    for (;;) {
+        std::string header;
+        std::size_t contentLength = 0;
+        bool hasLength = false;
+        while (std::getline(std::cin, header)) {
+            if (!header.empty() && header.back() == '\r') header.pop_back();
+            if (header.empty()) break;
+            const std::string prefix = "Content-Length:";
+            if (header.rfind(prefix, 0) == 0) {
+                try {
+                    contentLength = static_cast<std::size_t>(std::stoull(header.substr(prefix.size())));
+                    hasLength = true;
+                } catch (...) { return false; }
+            }
+        }
+        if (!std::cin || !hasLength || contentLength > 16 * 1024 * 1024) return false;
+        std::string message(contentLength, '\0');
+        std::cin.read(message.data(), static_cast<std::streamsize>(contentLength));
+        if (static_cast<std::size_t>(std::cin.gcount()) != contentLength) return false;
+
+        const std::string method = jsonStringField(message, "method").value_or("");
+        const std::string id = jsonRawField(message, "id").value_or("");
+        const auto uriValue = jsonStringField(message, "uri");
+        if (method == "exit") return true;
+        if (method == "initialize") {
+            writeLspMessage("{\"jsonrpc\":\"2.0\",\"id\":" + id +
+                ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,"
+                "\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true},"
+                "\"serverInfo\":{\"name\":\"PRCYTERAS\",\"version\":\"1.0\"}}}");
+        } else if (method == "shutdown") {
+            writeLspMessage("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}");
+        } else if (method == "textDocument/didOpen" || method == "textDocument/didChange" ||
+            method == "textDocument/didSave") {
+            if (!uriValue) continue;
+            const std::string uri = *uriValue;
+            auto document = documents.find(uri);
+            if (method == "textDocument/didOpen" || document == documents.end()) {
+                const std::string text = jsonStringField(message, "text").value_or("");
+                documents[uri] = Document{documentPathFromUri(uri), text};
+                document = documents.find(uri);
+            } else if (method == "textDocument/didChange") {
+                const std::string text = jsonStringField(message, "text").value_or("");
+                document->second.text = text;
+            }
+            const std::string diagnostics = compileDiagnostics(document->second.path, document->second.text);
+            writeLspMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                "\"params\":{\"uri\":\"" + jsonEscape(uri) + "\",\"diagnostics\":" + diagnostics + "}}");
+        } else if (method == "textDocument/didClose") {
+            if (uriValue) {
+                documents.erase(*uriValue);
+                writeLspMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                    "\"params\":{\"uri\":\"" + jsonEscape(*uriValue) + "\",\"diagnostics\":[]}}");
+            }
+        } else if (method == "textDocument/completion") {
+            static constexpr const char* words[] = {
+                "fn","class","struct","if","elif","else","while","for","each","in","match",
+                "case","default","try","catch","throw","return","break","continue","import",
+                "int","double","float","bool","string","auto","List","Function","Engine","File",
+                "System","Math","Json","UnitTest","true","false","null"
+            };
+            std::ostringstream items;
+            items << '[';
+            for (std::size_t i = 0; i < std::size(words); ++i) {
+                if (i) items << ',';
+                items << "{\"label\":\"" << words[i] << "\",\"kind\":14,\"detail\":\"PTS symbol\"}";
+            }
+            items << ']';
+            writeLspMessage("{\"jsonrpc\":\"2.0\",\"id\":" + id +
+                ",\"result\":{\"isIncomplete\":false,\"items\":" + items.str() + "}}");
+        } else if (method == "textDocument/hover") {
+            std::string hover;
+            if (uriValue) {
+                const auto document = documents.find(*uriValue);
+                const int lineNumber = jsonRawField(message, "line")
+                    ? std::max(0, std::stoi(*jsonRawField(message, "line"))) : 0;
+                const int character = jsonRawField(message, "character")
+                    ? std::max(0, std::stoi(*jsonRawField(message, "character"))) : 0;
+                if (document != documents.end()) {
+                    std::size_t lineStart = 0;
+                    for (int line = 0; line < lineNumber && lineStart < document->second.text.size(); ++line) {
+                        const std::size_t newline = document->second.text.find('\n', lineStart);
+                        lineStart = newline == std::string::npos ? document->second.text.size() : newline + 1;
+                    }
+                    const std::size_t newline = document->second.text.find('\n', lineStart);
+                    const std::size_t lineEnd = newline == std::string::npos
+                        ? document->second.text.size() : newline;
+                    std::size_t cursor = std::min(lineStart + static_cast<std::size_t>(character), lineEnd);
+                    const auto identifierByte = [](unsigned char ch) {
+                        return std::isalnum(ch) || ch == '_' || ch >= 0x80;
+                    };
+                    std::size_t begin = cursor, end = cursor;
+                    while (begin > lineStart && identifierByte(
+                        static_cast<unsigned char>(document->second.text[begin - 1]))) --begin;
+                    while (end < lineEnd && identifierByte(
+                        static_cast<unsigned char>(document->second.text[end]))) ++end;
+                    if (begin == end && begin > lineStart && identifierByte(
+                        static_cast<unsigned char>(document->second.text[begin - 1]))) {
+                        --begin;
+                        while (begin > lineStart && identifierByte(
+                            static_cast<unsigned char>(document->second.text[begin - 1]))) --begin;
+                    }
+                    hover = hoverForWord(document->second.text.substr(begin, end - begin));
+                }
+            }
+            writeLspMessage("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" +
+                (hover.empty() ? std::string("null") : hover) + "}");
+        } else if (!id.empty()) {
+            writeLspMessage("{\"jsonrpc\":\"2.0\",\"id\":" + id +
+                ",\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}}");
+        }
+    }
+}
 
 static std::string applyReleaseIRHints(const std::string& ir, bool releaseMode) {
     if (!releaseMode) return ir;
     std::istringstream input(ir);
     std::vector<std::string> lines;
+    std::unordered_map<std::string, unsigned> localAllocaAlignment;
     std::string line;
     const std::array<std::string_view, 7> floatingOpcodes = {
         "fadd", "fsub", "fmul", "fdiv", "frem", "fcmp", "fneg"
     };
+    //ben yaptım codex: derive array alignment from its element type; pointer arrays need pointer ABI alignment, not unconditional 32-byte alignment.
+    const auto naturalAllocaAlignment = [](const std::string& irLine, std::size_t allocaPosition) {
+        std::size_t typeStart = allocaPosition + std::string(" = alloca ").size();
+        while (typeStart < irLine.size() && std::isspace(static_cast<unsigned char>(irLine[typeStart]))) ++typeStart;
+        std::size_t typeEnd = typeStart;
+        if (typeStart < irLine.size() && (irLine[typeStart] == '[' || irLine[typeStart] == '<')) {
+            const char open = irLine[typeStart];
+            const char close = open == '[' ? ']' : '>';
+            unsigned depth = 0;
+            for (; typeEnd < irLine.size(); ++typeEnd) {
+                if (irLine[typeEnd] == open) ++depth;
+                else if (irLine[typeEnd] == close && --depth == 0) { ++typeEnd; break; }
+            }
+        } else {
+            while (typeEnd < irLine.size() && !std::isspace(static_cast<unsigned char>(irLine[typeEnd])) && irLine[typeEnd] != ',') ++typeEnd;
+        }
+        const std::string type = irLine.substr(typeStart, typeEnd - typeStart);
+        std::function<unsigned(std::string_view)> alignmentOf;
+        alignmentOf = [&](std::string_view llvmType) -> unsigned {
+            while (!llvmType.empty() && std::isspace(static_cast<unsigned char>(llvmType.front()))) llvmType.remove_prefix(1);
+            while (!llvmType.empty() && std::isspace(static_cast<unsigned char>(llvmType.back()))) llvmType.remove_suffix(1);
+            if (llvmType.starts_with("[")) {
+                const std::size_t separator = llvmType.find(" x ");
+                if (separator != std::string_view::npos && llvmType.size() > separator + 4)
+                    return alignmentOf(llvmType.substr(separator + 3, llvmType.size() - separator - 4));
+                return 8u;
+            }
+            if (llvmType.starts_with("<")) return 32u;
+            if (llvmType == "double" || llvmType == "i64" || llvmType.ends_with("*")) return 8u;
+            if (llvmType == "float" || llvmType == "i32") return 4u;
+            if (llvmType == "i16") return 2u;
+            if (llvmType == "i1" || llvmType == "i8") return 1u;
+            return 8u;
+        };
+        return alignmentOf(type);
+    };
     while (std::getline(input, line)) {
-        if (line.find(" = alloca ") != std::string::npos &&
+        const std::size_t allocaPosition = line.find(" = alloca ");
+        if (allocaPosition != std::string::npos &&
             line.find(", align ") == std::string::npos) {
-            line += ", align 32";
+            line += ", align " + std::to_string(naturalAllocaAlignment(line, allocaPosition));
+        }
+        if (allocaPosition != std::string::npos) {
+            std::string local = line.substr(0, allocaPosition);
+            const std::size_t first = local.find_first_not_of(" \t");
+            const std::size_t last = local.find_last_not_of(" \t");
+            if (first != std::string::npos) {
+                const std::size_t alignPosition = line.find(", align ", allocaPosition);
+                unsigned alignment = naturalAllocaAlignment(line, allocaPosition);
+                if (alignPosition != std::string::npos)
+                    alignment = static_cast<unsigned>(std::stoul(line.substr(alignPosition + 8)));
+                localAllocaAlignment[local.substr(first, last - first + 1)] = alignment;
+            }
+        }
+        if ((line.find(" = load ") != std::string::npos || line.rfind("  store ", 0) == 0) &&
+            line.find(", align ") == std::string::npos) {
+            const std::size_t pointerPosition = line.rfind('%');
+            if (pointerPosition != std::string::npos) {
+                std::size_t end = pointerPosition + 1;
+                while (end < line.size() && (std::isalnum(static_cast<unsigned char>(line[end])) ||
+                       line[end] == '_' || line[end] == '.' || line[end] == '$' || line[end] == '-')) ++end;
+                const std::string pointer = line.substr(pointerPosition, end - pointerPosition);
+                if (const auto alignment = localAllocaAlignment.find(pointer);
+                    alignment != localAllocaAlignment.end()) {
+                    const std::string alignmentText = ", align " + std::to_string(alignment->second);
+                    const std::size_t debugAttachment = line.find(", !dbg ");
+                    if (debugAttachment == std::string::npos) line += alignmentText;
+                    else line.insert(debugAttachment, alignmentText);
+                }
+            }
         }
         for (const std::string_view opcode : floatingOpcodes) {
             const std::string needle = " = " + std::string(opcode);
@@ -2835,6 +5520,15 @@ static std::wstring quoteArg(const std::wstring& value) {
     return result;
 }
 
+static std::wstring psLiteral(std::wstring value) {
+    std::wstring escaped;
+    for (wchar_t character : value) {
+        if (character == L'\'') escaped += L"''";
+        else escaped.push_back(character);
+    }
+    return L"'" + escaped + L"'";
+}
+
 static std::wstring executablePath() {
     std::wstring buffer(32768, L'\0');
     DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
@@ -2876,13 +5570,457 @@ static DWORD runProcess(const std::wstring& app, const std::wstring& args) {
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(app.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process))
-        throw std::runtime_error("LLVM arac zinciri baslatilamadi. PRCYTERAS kurulumunu onarin.");
+        throw std::runtime_error("Derleme araci baslatilamadi: " + fs::path(app).filename().string());
     CloseHandle(process.hThread);
     WaitForSingleObject(process.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(process.hProcess, &code);
     CloseHandle(process.hProcess);
     return code;
+}
+
+static int runTestSuite(const fs::path& requestedPath) {
+    fs::path testPath = requestedPath.empty() ? fs::current_path() / L"tests" : requestedPath;
+    if (!fs::exists(testPath))
+        throw std::runtime_error("Test yolu bulunamadi: " + testPath.string());
+
+    std::vector<fs::path> sources;
+    if (fs::is_regular_file(testPath)) {
+        if (testPath.extension() != L".pts")
+            throw std::runtime_error("Test dosyasi .pts uzantisini kullanmali.");
+        sources.push_back(fs::absolute(testPath));
+    } else if (fs::is_directory(testPath)) {
+        std::error_code iterationError;
+        for (fs::recursive_directory_iterator it(testPath, iterationError), end;
+             !iterationError && it != end; it.increment(iterationError)) {
+            if (it->is_regular_file(iterationError) && it->path().extension() == L".pts")
+                sources.push_back(fs::absolute(it->path()));
+        }
+        if (iterationError)
+            throw std::runtime_error("Test klasoru taranamadi: " + iterationError.message());
+    } else {
+        throw std::runtime_error("Test yolu normal bir dosya veya klasor olmali.");
+    }
+    std::sort(sources.begin(), sources.end());
+    if (sources.empty())
+        throw std::runtime_error("Test yolunda .pts dosyasi bulunamadi.");
+
+    const fs::path outputRoot = fs::temp_directory_path() /
+        (L"prcyteras-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(GetTickCount64()));
+    fs::create_directories(outputRoot);
+    struct OutputCleanup {
+        fs::path directory;
+        ~OutputCleanup() {
+            std::error_code ignored;
+            fs::remove_all(directory, ignored);
+        }
+    } cleanup{outputRoot};
+
+    const std::wstring compiler = executablePath();
+    std::size_t passed = 0;
+    std::size_t failed = 0;
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        const fs::path executable = outputRoot / (std::to_wstring(index + 1) + L".exe");
+        const std::wstring compileArgs = L"cargo " + quoteArg(sources[index].wstring()) +
+            L" --test-mode -o " + quoteArg(executable.wstring());
+        DWORD result = 1;
+        try {
+            result = runProcess(compiler, compileArgs);
+            if (result == 0) result = runProcess(executable.wstring(), L"");
+        } catch (const std::exception& error) {
+            std::cerr << "TEST-FAIL " << sources[index].string() << ": " << error.what() << "\n";
+            ++failed;
+            continue;
+        }
+        if (result == 0) {
+            std::wcout << L"TEST-PASS " << sources[index].filename().wstring() << L"\n";
+            ++passed;
+        } else {
+            std::wcout << L"TEST-FAIL " << sources[index].filename().wstring()
+                       << L" (exit " << result << L")\n";
+            ++failed;
+        }
+    }
+    std::wcout << L"Test sonucu: " << passed << L"/" << sources.size()
+               << L" basarili, " << failed << L" basarisiz.\n";
+    return failed == 0 ? 0 : 1;
+}
+
+static void appendLe16(std::vector<std::uint8_t>& output, std::uint16_t value) {
+    output.push_back(static_cast<std::uint8_t>(value & 0xff));
+    output.push_back(static_cast<std::uint8_t>(value >> 8));
+}
+
+static void appendLe32(std::vector<std::uint8_t>& output, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        output.push_back(static_cast<std::uint8_t>((value >> shift) & 0xff));
+}
+
+static void patchLe32(std::vector<std::uint8_t>& output, std::size_t offset, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        output.at(offset + shift / 8) = static_cast<std::uint8_t>((value >> shift) & 0xff);
+}
+
+static void appendXmlStringLength(std::vector<std::uint8_t>& output, std::size_t length) {
+    if (length > 0x7f) {
+        output.push_back(static_cast<std::uint8_t>((length >> 8) | 0x80));
+        output.push_back(static_cast<std::uint8_t>(length & 0xff));
+    } else {
+        output.push_back(static_cast<std::uint8_t>(length));
+    }
+}
+
+static std::vector<std::uint8_t> makeAndroidManifest(const std::string& packageName) {
+    const std::vector<std::string> strings = {
+        "android", "http://schemas.android.com/apk/res/android", "manifest", "package", packageName,
+        "uses-sdk", "minSdkVersion", "targetSdkVersion", "application", "label", "PTS Beta 1.1",
+        "hasCode", "allowBackup", "extractNativeLibs", "activity", "name", "android.app.NativeActivity",
+        "exported", "intent-filter", "action", "android.intent.action.MAIN", "category",
+        "android.intent.category.LAUNCHER", "meta-data", "android.app.lib_name", "value", "pts", "true", "false"
+    };
+    std::unordered_map<std::string, std::uint32_t> indices;
+    for (std::size_t i = 0; i < strings.size(); ++i)
+        indices.emplace(strings[i], static_cast<std::uint32_t>(i));
+    constexpr std::uint32_t noIndex = 0xffffffffu;
+    auto stringIndex = [&](const std::string& value) {
+        const auto found = indices.find(value);
+        if (found == indices.end()) throw std::runtime_error("Android manifest string is missing: " + value);
+        return found->second;
+    };
+
+    std::vector<std::uint8_t> output;
+    appendLe16(output, 0x0003);
+    appendLe16(output, 8);
+    appendLe32(output, 0);
+
+    std::vector<std::uint8_t> pool;
+    appendLe16(pool, 0x0001);
+    appendLe16(pool, 28);
+    appendLe32(pool, 0);
+    appendLe32(pool, static_cast<std::uint32_t>(strings.size()));
+    appendLe32(pool, 0);
+    appendLe32(pool, 0x100);
+    appendLe32(pool, static_cast<std::uint32_t>(28 + strings.size() * 4));
+    appendLe32(pool, 0);
+    std::vector<std::uint8_t> stringData;
+    for (const std::string& value : strings) {
+        appendLe32(pool, static_cast<std::uint32_t>(stringData.size()));
+        appendXmlStringLength(stringData, value.size());
+        appendXmlStringLength(stringData, value.size());
+        stringData.insert(stringData.end(), value.begin(), value.end());
+        stringData.push_back(0);
+    }
+    pool.insert(pool.end(), stringData.begin(), stringData.end());
+    while ((pool.size() & 3) != 0) pool.push_back(0);
+    patchLe32(pool, 4, static_cast<std::uint32_t>(pool.size()));
+    output.insert(output.end(), pool.begin(), pool.end());
+
+    const std::unordered_map<std::string, std::uint32_t> attributeIds = {
+        {"label", 0x01010001}, {"hasCode", 0x0101000c}, {"name", 0x01010003},
+        {"exported", 0x01010010}, {"value", 0x01010024}, {"minSdkVersion", 0x0101020c},
+        {"targetSdkVersion", 0x01010270}, {"allowBackup", 0x01010280},
+        {"extractNativeLibs", 0x010104ea}
+    };
+    std::vector<std::uint8_t> resourceMap;
+    appendLe16(resourceMap, 0x0180);
+    appendLe16(resourceMap, 8);
+    appendLe32(resourceMap, static_cast<std::uint32_t>(8 + strings.size() * 4));
+    for (const std::string& value : strings) {
+        const auto id = attributeIds.find(value);
+        appendLe32(resourceMap, id == attributeIds.end() ? 0 : id->second);
+    }
+    output.insert(output.end(), resourceMap.begin(), resourceMap.end());
+
+    auto appendNodeHeader = [&](std::uint16_t type, std::uint32_t line) {
+        const std::size_t start = output.size();
+        appendLe16(output, type);
+        appendLe16(output, 16);
+        appendLe32(output, 0);
+        appendLe32(output, line);
+        appendLe32(output, noIndex);
+        return start;
+    };
+    auto finishChunk = [&](std::size_t start) {
+        patchLe32(output, start + 4, static_cast<std::uint32_t>(output.size() - start));
+    };
+    auto appendNamespace = [&](std::uint16_t type) {
+        const std::size_t start = appendNodeHeader(type, 1);
+        appendLe32(output, noIndex);
+        appendLe32(output, stringIndex("android"));
+        appendLe32(output, stringIndex("http://schemas.android.com/apk/res/android"));
+        finishChunk(start);
+    };
+    struct Attribute {
+        std::uint32_t ns;
+        std::uint32_t name;
+        std::uint32_t raw;
+        std::uint8_t type;
+        std::uint32_t data;
+    };
+    auto appendElement = [&](std::uint16_t type, const std::string& name, const std::vector<Attribute>& attributes) {
+        const std::size_t start = appendNodeHeader(type, 1);
+        appendLe32(output, noIndex);
+        appendLe32(output, stringIndex(name));
+        if (type == 0x0102) {
+            appendLe16(output, 20);
+            appendLe16(output, 20);
+            appendLe16(output, static_cast<std::uint16_t>(attributes.size()));
+            appendLe16(output, 0);
+            appendLe16(output, 0);
+            appendLe16(output, 0);
+            for (const Attribute& attribute : attributes) {
+                appendLe32(output, attribute.ns);
+                appendLe32(output, attribute.name);
+                appendLe32(output, attribute.raw);
+                appendLe16(output, 8);
+                output.push_back(0);
+                output.push_back(attribute.type);
+                appendLe32(output, attribute.data);
+            }
+        }
+        finishChunk(start);
+    };
+    const std::uint32_t androidNs = stringIndex("http://schemas.android.com/apk/res/android");
+    const std::uint8_t stringType = 0x03;
+    const std::uint8_t intType = 0x10;
+    const std::uint8_t boolType = 0x12;
+    auto plain = [&](const std::string& name, const std::string& value) {
+        return Attribute{noIndex, stringIndex(name), stringIndex(value), stringType, stringIndex(value)};
+    };
+    auto androidString = [&](const std::string& name, const std::string& value) {
+        return Attribute{androidNs, stringIndex(name), stringIndex(value), stringType, stringIndex(value)};
+    };
+    auto androidBoolean = [&](const std::string& name, bool value) {
+        return Attribute{androidNs, stringIndex(name), stringIndex(value ? "true" : "false"),
+                         boolType, value ? 1u : 0u};
+    };
+    auto androidInteger = [&](const std::string& name, std::uint32_t value) {
+        return Attribute{androidNs, stringIndex(name), noIndex, intType, value};
+    };
+    auto endElement = [&](const std::string& name) { appendElement(0x0103, name, {}); };
+
+    appendNamespace(0x0100);
+    appendElement(0x0102, "manifest", {plain("package", packageName)});
+    appendElement(0x0102, "uses-sdk", {
+        androidInteger("minSdkVersion", 21), androidInteger("targetSdkVersion", 28)
+    });
+    endElement("uses-sdk");
+    appendElement(0x0102, "application", {
+        androidString("label", "PTS Beta 1.1"), androidBoolean("hasCode", false),
+        androidBoolean("allowBackup", false), androidBoolean("extractNativeLibs", true)
+    });
+    appendElement(0x0102, "activity", {
+        androidString("name", "android.app.NativeActivity"), androidBoolean("exported", true)
+    });
+    appendElement(0x0102, "intent-filter", {});
+    appendElement(0x0102, "action", {androidString("name", "android.intent.action.MAIN")});
+    endElement("action");
+    appendElement(0x0102, "category", {androidString("name", "android.intent.category.LAUNCHER")});
+    endElement("category");
+    endElement("intent-filter");
+    appendElement(0x0102, "meta-data", {
+        androidString("name", "android.app.lib_name"), androidString("value", "pts")
+    });
+    endElement("meta-data");
+    endElement("activity");
+    endElement("application");
+    endElement("manifest");
+    appendNamespace(0x0101);
+    patchLe32(output, 4, static_cast<std::uint32_t>(output.size()));
+    return output;
+}
+
+static std::wstring findProgram(const wchar_t* name) {
+    std::vector<wchar_t> path(32768);
+    const DWORD length = SearchPathW(nullptr, name, nullptr, static_cast<DWORD>(path.size()), path.data(), nullptr);
+    if (length == 0 || length >= path.size()) return {};
+    return std::wstring(path.data(), length);
+}
+
+static fs::path findBundledProfdata(const fs::path& executableDirectory) {
+    const std::array<fs::path, 4> candidates = {
+        executableDirectory / L"llvm" / L"bin" / L"llvm-profdata.exe",
+        executableDirectory / L"zig" / L"lib" / L"llvm" / L"bin" / L"llvm-profdata.exe",
+        executableDirectory / L"llvm-profdata.exe",
+        executableDirectory / L"tools" / L"llvm-profdata.exe"
+    };
+    for (const auto& candidate : candidates) if (fs::exists(candidate)) return candidate;
+    const std::wstring path = findProgram(L"llvm-profdata.exe");
+    return path.empty() ? fs::path{} : fs::path(path);
+}
+
+static void writeBinaryFile(const fs::path& path, const std::vector<std::uint8_t>& data) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) throw std::runtime_error("Android manifest dosyasi olusturulamadi.");
+    output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    if (!output) throw std::runtime_error("Android manifest dosyasi yazilamadi.");
+}
+
+static void writePowerShellScript(const fs::path& path, const std::wstring& script) {
+    const int byteCount = WideCharToMultiByte(CP_UTF8, 0, script.data(), static_cast<int>(script.size()),
+                                               nullptr, 0, nullptr, nullptr);
+    if (byteCount <= 0) throw std::runtime_error("APK paketleme betigi UTF-8'e donusturulemedi.");
+    std::string utf8(static_cast<std::size_t>(byteCount), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, script.data(), static_cast<int>(script.size()),
+                        utf8.data(), byteCount, nullptr, nullptr);
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    const char bom[] = {static_cast<char>(0xef), static_cast<char>(0xbb), static_cast<char>(0xbf)};
+    output.write(bom, sizeof(bom));
+    output.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+    if (!output) throw std::runtime_error("APK paketleme betigi yazilamadi.");
+}
+
+static std::string androidPackageName(const fs::path& sourcePath) {
+    std::wstring stem = sourcePath.stem().wstring();
+    std::string suffix;
+    for (wchar_t character : stem) {
+        if (character >= L'A' && character <= L'Z') character = static_cast<wchar_t>(character - L'A' + L'a');
+        if ((character >= L'a' && character <= L'z') || (character >= L'0' && character <= L'9'))
+            suffix.push_back(static_cast<char>(character));
+        else if (!suffix.empty() && suffix.back() != '_')
+            suffix.push_back('_');
+        if (suffix.size() >= 48) break;
+    }
+    while (!suffix.empty() && suffix.back() == '_') suffix.pop_back();
+    if (suffix.empty()) suffix = "app";
+    return "org.prcyteras.app_" + suffix;
+}
+
+static void rejectUnsupportedAndroidCalls(const std::string& ir) {
+    const std::array<std::string_view, 5> unsupported = {
+        "@pts_file_call(", "@pts_system_call(",
+        "@pts_stdlib_call(", "@pts_arena_call(",
+        "@pts_call_namespace("
+    };
+    for (const std::string_view symbol : unsupported) {
+        std::size_t position = ir.find(symbol);
+        while (position != std::string::npos) {
+            const std::size_t lineStart = ir.rfind('\n', position);
+            const std::string_view line(ir.data() + (lineStart == std::string::npos ? 0 : lineStart + 1),
+                                        position - (lineStart == std::string::npos ? 0 : lineStart + 1));
+            if (line.find("call ") != std::string_view::npos)
+                throw std::runtime_error("Android hedefinde bu PTS API'si henuz desteklenmiyor. Engine, Engine3D ve UI temel grafik API'leri desteklenir; dosya ve diger platform API'leri icin Android modulu gerekir.");
+            position = ir.find(symbol, position + symbol.size());
+        }
+    }
+}
+
+static DWORD runPowerShellScript(const fs::path& scriptPath) {
+    const std::wstring powershell = findProgram(L"powershell.exe");
+    if (powershell.empty()) throw std::runtime_error("APK paketlemek icin Windows PowerShell bulunamadi.");
+    return runProcess(powershell, L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + quoteArg(scriptPath.wstring()));
+}
+
+static DWORD buildAndroidApk(const fs::path& zigCompiler, const fs::path& androidRuntime,
+                             const fs::path& sourcePath,
+                             const fs::path& tempDir, const fs::path& outputPath,
+                             const std::string& ir,
+                             bool releaseMode, const fs::path& optTool, const fs::path& pollyPlugin) {
+    rejectUnsupportedAndroidCalls(ir);
+    if (!fs::exists(androidRuntime))
+        throw std::runtime_error("Android runtime pts_android_runtime.c bulunamadi.");
+    const std::wstring keytool = findProgram(L"keytool.exe");
+    const std::wstring jarsigner = findProgram(L"jarsigner.exe");
+    if (keytool.empty() || jarsigner.empty())
+        throw std::runtime_error("APK imzalamak icin JDK keytool ve jarsigner PATH'te bulunmali.");
+
+    const fs::path androidWork = tempDir / L"android";
+    const fs::path nativeDirectory = androidWork / L"lib" / L"arm64-v8a";
+    const fs::path linkSupport = tempDir / L"android-link-support";
+    fs::create_directories(nativeDirectory);
+    fs::create_directories(linkSupport);
+    writeBinaryFile(androidWork / L"AndroidManifest.xml", makeAndroidManifest(androidPackageName(sourcePath)));
+    const fs::path projectAssets = sourcePath.parent_path() / L"assets";
+    if (fs::is_directory(projectAssets)) {
+        std::error_code assetCopyError;
+        fs::copy(projectAssets, androidWork / L"assets", fs::copy_options::recursive | fs::copy_options::overwrite_existing, assetCopyError);
+        if (assetCopyError) throw std::runtime_error("Android assets klasoru APK paketine kopyalanamadi: " + assetCopyError.message());
+    }
+    const fs::path stubSource = linkSupport / L"android_link_stub.c";
+    {
+        std::ofstream stub(stubSource, std::ios::binary | std::ios::trunc);
+        stub << "void pts_android_link_stub(void) {}\n";
+        if (!stub) throw std::runtime_error("Android linker yardimci dosyasi olusturulamadi.");
+    }
+    for (const std::wstring& library : {L"android", L"EGL", L"GLESv2", L"z", L"m", L"c"}) {
+        const fs::path stubLibrary = linkSupport / (L"lib" + library + L".so");
+        const std::wstring soname = L"-Wl,-soname,lib" + library + L".so";
+        const std::wstring args = L"cc -target aarch64-linux-android -fPIC -shared -nostdlib " +
+            quoteArg(stubSource.wstring()) + L" " + quoteArg(soname) + L" -o " + quoteArg(stubLibrary.wstring());
+        const DWORD code = runProcess(zigCompiler.wstring(), args);
+        if (code != 0) return code;
+    }
+
+    fs::path irPath = tempDir / L"main.android.ll";
+    {
+        std::ofstream irFile(irPath, std::ios::binary | std::ios::trunc);
+        if (!irFile) throw std::runtime_error("Android LLVM IR dosyasi olusturulamadi.");
+        irFile.write(ir.data(), static_cast<std::streamsize>(ir.size()));
+        if (!irFile) throw std::runtime_error("Android LLVM IR dosyasi yazilamadi.");
+    }
+    if (releaseMode) {
+        const fs::path optimizedIR = tempDir / L"main.android.polly.ll";
+        const std::wstring optArgs = quoteArg((L"-load-pass-plugin=" + pollyPlugin.wstring())) +
+            L" -polly -polly-vectorizer=stripmine -passes=default<O3>,polly " +
+            quoteArg(irPath.wstring()) + L" -S -o " + quoteArg(optimizedIR.wstring());
+        const DWORD code = runProcess(optTool.wstring(), optArgs);
+        if (code != 0) return code;
+        irPath = optimizedIR;
+    }
+
+    const fs::path libraryPath = nativeDirectory / L"libpts.so";
+    std::wstring linkArgs = L"cc -target aarch64-linux-android -O3 -fPIC -shared -nostdlib "
+        L"-Wl,-soname,libpts.so -Wl,--no-as-needed ";
+    if (releaseMode) linkArgs += L"-flto=full -Wl,-s ";
+    linkArgs +=
+        quoteArg((linkSupport / L"libandroid.so").wstring()) + L" " +
+        quoteArg((linkSupport / L"libEGL.so").wstring()) + L" " +
+        quoteArg((linkSupport / L"libGLESv2.so").wstring()) + L" " +
+        quoteArg((linkSupport / L"libz.so").wstring()) + L" " +
+        quoteArg((linkSupport / L"libm.so").wstring()) + L" " +
+        quoteArg((linkSupport / L"libc.so").wstring()) + L" " +
+        quoteArg(irPath.wstring()) + L" " + quoteArg(androidRuntime.wstring()) +
+        L" -o " + quoteArg(libraryPath.wstring());
+    const DWORD linkCode = runProcess(zigCompiler.wstring(), linkArgs);
+    if (linkCode != 0) return linkCode;
+
+    const fs::path unsignedApk = tempDir / L"application-unsigned.apk";
+    const fs::path zipScript = tempDir / L"package-apk.ps1";
+    const std::wstring zipScriptText =
+        L"$ErrorActionPreference='Stop';Add-Type -AssemblyName System.IO.Compression;Add-Type -AssemblyName System.IO.Compression.FileSystem;"
+        L"$root=" + psLiteral(androidWork.wstring()) + L";$out=" + psLiteral(unsignedApk.wstring()) +
+        L";$zip=[IO.Compression.ZipFile]::Open($out,[IO.Compression.ZipArchiveMode]::Create);"
+        LR"PS(try { Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {
+  $relative=$_.FullName.Substring($root.Length+1).Replace('\','/');
+  $entry=$zip.CreateEntry($relative,[IO.Compression.CompressionLevel]::Optimal);
+  $source=[IO.File]::OpenRead($_.FullName);$target=$entry.Open();
+  try {$source.CopyTo($target)} finally {$target.Dispose();$source.Dispose()}
+}} finally {$zip.Dispose()}
+)PS";
+    writePowerShellScript(zipScript, zipScriptText);
+    const DWORD packageCode = runPowerShellScript(zipScript);
+    if (packageCode != 0) return packageCode;
+
+    const fs::path keystore = tempDir / L"android-debug.keystore";
+    const fs::path signedApk = tempDir / L"application-signed.apk";
+    const std::wstring keyArgs = L"-genkeypair -noprompt -keystore " + quoteArg(keystore.wstring()) +
+        L" -storepass changeit -keypass changeit -alias pts-debug -keyalg RSA -keysize 2048 -validity 3650 "
+        L"-dname \"CN=PTS Beta 1.1, O=PRCYTERAS, C=US\"";
+    const DWORD keyCode = runProcess(keytool, keyArgs);
+    if (keyCode != 0) return keyCode;
+    const std::wstring signArgs = L"-keystore " + quoteArg(keystore.wstring()) +
+        L" -storepass changeit -keypass changeit -digestalg SHA-256 -sigalg SHA256withRSA -signedjar " +
+        quoteArg(signedApk.wstring()) + L" " + quoteArg(unsignedApk.wstring()) + L" pts-debug";
+    const DWORD signCode = runProcess(jarsigner, signArgs);
+    if (signCode != 0) return signCode;
+
+    const fs::path absoluteOutput = fs::absolute(outputPath);
+    fs::create_directories(absoluteOutput.parent_path());
+    std::error_code copyError;
+    fs::copy_file(signedApk, absoluteOutput, fs::copy_options::overwrite_existing, copyError);
+    if (copyError) throw std::runtime_error("Imzali APK hedef konuma kopyalanamadi.");
+    return 0;
 }
 
 static int usage() {
@@ -2894,25 +6032,75 @@ static int usage() {
             if (it->is_directory(packageError) && !packageError) ++bundledCount;
         }
     }
-    std::cout << "PRCYTERAS Beta 1.0 (yerel paket katalogi: " << bundledCount << " paket)\n"
+    std::cout << "C+ (PTS / PRCYTERAS) Beta 1.1 (yerel paket katalogi: " << bundledCount << " paket)\n"
               << "Kullanim: pts cargo <kaynak.pts> [-o <herhangi-bir-konum\\cikti.exe>] [--release] [--portable] [--windowed]\n"
-              << "          pts cargo install [paket...]  (paket yazilmazsa tum yerel katalog)\n"
-              << "          pts cargo install --all\n"
+              << "          [--toml [pts.toml]] veya --toml=<yol> (istege bagli proje/release ayarlari)\n"
+              << "          pts cargo <kaynak.pts> --debug  (kaynak satiri hata ayiklama bilgisi)\n"
+              << "          pts test [klasor|test.pts]  (test dosyalarini derle ve calistir)\n"
+              << "          pts doc [paket]  (yerel standart kutuphane belgeleri)\n"
+              << "          pts lsp  (stdio ile LSP: tamamlama, hover, diagnostics)\n"
+              << "          pts cargo <kaynak.pts> --release-max [--pgo-use=<profdata>]\n"
+              << "          pts cargo <kaynak.pts> --pgo-generate | --pgo-use=<profdata>\n"
+              << "          pts cargo pgo-merge <cikti.profdata> <girdi.profraw...>\n"
+              << "          pts cargo install <paket>  (dagitim paketini kurar; varsa upstream'i indirir)\n"
+              << "          pts cargo install <paket1> <paket2> ...\n"
+              << "          pts cargo install --all  (dagitimdaki tum PTS paketlerini kurar)\n"
               << "          pts cargo list\n"
               << "          pts cargo search\n"
               << "          pts cargo uninstall <paket>\n"
+              << "          pts cargo uninstall --all  (LOCALAPPDATA\\PRCYTERAS\\packages altindaki tum kurulu paketleri kaldirir)\n"
               << "Ornek: pts cargo merhaba.pts\n"
               << "Oyun: pts cargo oyun.pts --windowed --release\n"
+              << "Android APK: pts cargo uygulama.pts --android [-o uygulama.apk]\n"
+              << "iOS IPA derlemesi macOS ve Xcode gerektirir.\n"
               << "Baska konuma: pts cargo \"C:\\Projeler\\oyun.pts\" -o \"D:\\Derlemeler\\oyun.exe\" --windowed --release\n"
-              << "Paket kur: pts cargo install [paket...] veya pts cargo install --all | Katalog: pts cargo search\n"
-              << "Not: Paketler bu kurulumla birlikte gelen yerel katalogdan kopyalanir; uzak internet deposu yoktur.\n"
+              << "Paket kur: pts cargo install <paket> | tum paketler: pts cargo install --all\n"
+              << "Indirme yuzdesi yalnizca manifestteki upstream dosyalari icin gercek aktarilan baytlardan hesaplanir.\n"
+              << "Upstream bulunmayan PTS modulleri dagitim paketinden kurulur; sahte indirme gosterilmez.\n"
               << "Kurulu paketler: %LOCALAPPDATA%\\PRCYTERAS\\packages\n"
-              << "-O1, -O2 ve -O3 alternatif optimizasyon seviyeleridir; normal derleme ve --release -O3 kullanir.\n"
-              << "--release Polly stripmine, full LTO, PTS kodunda fast-math, hizalama, dongu ipuclari, fastcc ve sembol temizlemeyi acar.\n"
-              << "--release: signed tasma tanimsizdir; fast-math kayan nokta sonuclarini degistirebilir.\n"
-              << "Runtime IEEE kayan nokta davranisini korumak icin C++ runtime fast-math olmadan derlenir.\n"
-              << "--portable, --release ciktisini farkli x64 islemcilerde calismaya daha uygun uretir.\n"
-              << "Derleyici hatalari kaynak satirini ve konumunu gosterir.\n";
+              << "--release\n"
+              << "PCY\n"
+              << "Zig/LLVM\n"
+              << "LLVM Clang++\n"
+              << "LLD\n"
+              << "LLVM opt\n"
+              << "Polly\n"
+              << "prcyteras-polly.dll\n"
+              << "GNU OpenMP/libgomp\n"
+              << "LLVM PGO\n"
+              << "clang.exe\n"
+              << "llvm-profdata.exe\n"
+              << "libclang_rt.profile-x86_64.a\n"
+              << "mimalloc\n"
+              << "-O3\n"
+              << "-flto=full\n"
+              << "-march=native\n"
+              << "-mtune=native\n"
+              << "-mcpu=native\n"
+              << "-fno-rtti\n"
+              << "-fomit-frame-pointer\n"
+              << "-ffunction-sections\n"
+              << "-fdata-sections\n"
+              << "-Wl,--gc-sections\n"
+              << "-Wl,-s\n"
+              << "fast-math\n"
+              << "fastcc\n"
+              << "tail calls\n"
+              << "noalias/nocapture\n"
+              << "loop vectorization\n"
+              << "loop interleaving\n"
+              << "64-byte alignment\n"
+              << "default<O3>\n"
+              << "polly\n"
+              << "-polly-vectorizer=stripmine\n"
+              << "-polly-parallel\n"
+              << "-polly-omp-backend=GNU\n"
+              << "-fopenmp=libgomp\n"
+              << "pgo-instr-gen\n"
+              << "pgo-instr-use-pipeline\n"
+              << "-fprofile-instr-use\n"
+              << "-fprofile-instr-generate\n"
+              << "PTS_RUNTIME_OPENMP\n";
     return 0;
 }
 
@@ -2922,12 +6110,62 @@ int wmain(int argc, wchar_t** argv) {
     fs::path diagnosticSourcePath;
     std::string diagnosticSource;
     if (argc < 2 || std::wstring(argv[1]) == L"--yardim" || std::wstring(argv[1]) == L"--help") return usage();
+    if (std::wstring(argv[1]) == L"lsp") {
+        if (argc != 2) {
+            std::wcerr << L"Kullanim: pts lsp\n";
+            return 1;
+        }
+        return runLanguageServer() ? 0 : 1;
+    }
+    if (std::wstring(argv[1]) == L"test" || std::wstring(argv[1]) == L"testler") {
+        if (argc > 3) {
+            std::wcerr << L"Kullanim: pts test [klasor|test.pts]\n";
+            return 1;
+        }
+        try {
+            return runTestSuite(argc == 3 ? fs::path(argv[2]) : fs::path{});
+        } catch (const std::exception& error) {
+            std::cerr << "PRCYTERAS test hatasi: " << error.what() << "\n";
+            return 1;
+        }
+    }
+    if (std::wstring(argv[1]) == L"doc" || std::wstring(argv[1]) == L"docs") {
+        if (argc > 3) {
+            std::wcerr << L"Kullanim: pts doc [paket]\n";
+            return 1;
+        }
+        try {
+            return showPackageDocumentation(argc == 3 ? std::wstring(argv[2]) : std::wstring{});
+        } catch (const std::exception& error) {
+            std::cerr << "PRCYTERAS dokumantasyon hatasi: " << error.what() << "\n";
+            return 1;
+        }
+    }
     // ben yaptım opencode - 2026-11-14 - paket CLI komutlari
     if (std::wstring(argv[1]) == L"cargo" && argc >= 3) {
         const std::wstring command(argv[2]);
+        if (command == L"--help" || command == L"-h" || command == L"--yardim")
+            return usage();
+        if (command == L"pgo-merge") {
+            if (argc < 5) {
+                std::wcerr << L"Kullanim: pts cargo pgo-merge <cikti.profdata> <girdi.profraw...>\n";
+                return 1;
+            }
+            const fs::path profdata = findBundledProfdata(fs::path(executablePath()).parent_path());
+            if (profdata.empty()) {
+                std::wcerr << L"llvm-profdata.exe bulunamadi; LLVM araclarini kurulum dizinine ekleyin.\n";
+                return 1;
+            }
+            std::wstring args = L"merge -o " + quoteArg(fs::absolute(fs::path(argv[3])).wstring()) + L" ";
+            for (int i = 4; i < argc; ++i) args += quoteArg(fs::path(argv[i]).wstring()) + L" ";
+            return static_cast<int>(runProcess(profdata.wstring(), args));
+        }
         if (command == L"install" || command == L"kur") {
             try {
-                if (argc == 3) return installAllBundledPackages();
+                if (argc == 3) {
+                    std::wcerr << L"Kullanim: pts cargo install <paket> | tum paketler icin: pts cargo install --all\n";
+                    return 1;
+                }
                 if (argc == 4 && std::wstring(argv[3]) == L"--all") return installAllBundledPackages();
                 for (int i = 3; i < argc; ++i) installBundledPackage(argv[i]);
                 return 0;
@@ -2946,10 +6184,17 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (command == L"uninstall" || command == L"kaldir") {
             if (argc < 4) {
-                std::wcerr << L"Kullanim: pts cargo uninstall <paket>\n";
+                std::wcerr << L"Kullanim: pts cargo uninstall <paket> | pts cargo uninstall --all\n";
                 return 1;
             }
             try {
+                if (argc == 4 && std::wstring(argv[3]) == L"--all") return uninstallAllPackages();
+                for (int i = 3; i < argc; ++i) {
+                    if (std::wstring(argv[i]) == L"--all") {
+                        std::wcerr << L"HATA: --all diger paket adlariyla birlikte kullanilamaz.\n";
+                        return 1;
+                    }
+                }
                 for (int i = 3; i < argc; ++i) uninstallPackage(argv[i]);
                 return 0;
             } catch (const std::exception& e) {
@@ -2968,28 +6213,106 @@ int wmain(int argc, wchar_t** argv) {
         fs::path outputPath = sourcePath;
         outputPath.replace_extension(L".exe");
         bool releaseMode = false;
+        bool debugMode = false;
+        bool testExecutionMode = false;
         bool portableMode = false;
         bool windowed = false;
+        bool androidMode = false;
+        bool iosMode = false;
+        bool releaseMax = false;
+        bool cliRelease = false;
+        bool cliReleaseMax = false;
+        bool cliPortable = false;
+        bool cliWindowed = false;
+        bool tomlEnabled = false;
+        std::optional<fs::path> tomlPath;
+        std::optional<PtsTomlConfig> tomlConfig;
+        bool pgoGenerate = false;
+        fs::path pgoUsePath;
+        fs::path pgoGeneratePath;
         for (int i = 3; i < argc; ++i) {
             if (std::wstring(argv[i]) == L"-o" && i + 1 < argc) outputPath = fs::path(argv[++i]);
-            else if (std::wstring(argv[i]) == L"--release") releaseMode = true;
-            else if (std::wstring(argv[i]) == L"--portable") portableMode = true;
-            else if (std::wstring(argv[i]) == L"--windowed" || std::wstring(argv[i]) == L"--no-console") windowed = true;
+            else if (std::wstring(argv[i]) == L"--release") { releaseMode = true; cliRelease = true; }
+            else if (std::wstring(argv[i]) == L"--debug" || std::wstring(argv[i]) == L"-g") debugMode = true;
+            else if (std::wstring(argv[i]) == L"--test-mode") testExecutionMode = true;
+            else if (std::wstring(argv[i]) == L"--release-max") { releaseMode = true; releaseMax = true; cliReleaseMax = true; }
+            else if (std::wstring(argv[i]) == L"--pgo-generate") { releaseMode = true; pgoGenerate = true; }
+            else if (std::wstring(argv[i]).rfind(L"--pgo-use=", 0) == 0) {
+                const std::wstring profile = std::wstring(argv[i]).substr(10);
+                if (profile.empty()) throw std::runtime_error("--pgo-use= sonrasinda .profdata dosyasi verin.");
+                releaseMode = true;
+                pgoUsePath = fs::path(profile);
+            }
+            else if (std::wstring(argv[i]) == L"--toml") {
+                tomlEnabled = true;
+                if (i + 1 < argc && std::wstring(argv[i + 1]).rfind(L"-", 0) != 0)
+                    tomlPath = fs::path(argv[++i]);
+            }
+            else if (std::wstring(argv[i]).rfind(L"--toml=", 0) == 0) {
+                const std::wstring path = std::wstring(argv[i]).substr(7);
+                if (path.empty()) throw std::runtime_error("--toml= sonrasinda pts.toml yolu verin.");
+                tomlEnabled = true;
+                tomlPath = fs::path(path);
+            }
+            else if (std::wstring(argv[i]) == L"--portable") { portableMode = true; cliPortable = true; }
+            else if (std::wstring(argv[i]) == L"--windowed" || std::wstring(argv[i]) == L"--no-console") {
+                windowed = true;
+                cliWindowed = true;
+            }
+            else if (std::wstring(argv[i]) == L"--android") androidMode = true;
+            else if (std::wstring(argv[i]) == L"--ios" || std::wstring(argv[i]) == L"--ıos") iosMode = true;
             else throw std::runtime_error("Bilinmeyen veya eksik derleme secenegi.");
         }
+        if (tomlEnabled) {
+            if (!tomlPath) tomlPath = sourcePath.parent_path() / L"pts.toml";
+            if (!fs::exists(*tomlPath))
+                throw std::runtime_error("pts.toml dosyasi bulunamadi: " + tomlPath->string());
+            if (!fs::is_regular_file(*tomlPath))
+                throw std::runtime_error("pts.toml normal bir dosya olmali: " + tomlPath->string());
+            tomlConfig = readPtsToml(*tomlPath);
+            portableMode = tomlConfig->portable.value_or(false) || cliPortable;
+            windowed = tomlConfig->windowed.value_or(false) || cliWindowed;
+            if (tomlConfig->hasRelease) {
+                if (cliRelease || cliReleaseMax)
+                    std::cerr << "Uyari: zaten optimizasyon kullaniliyor! --release/--release-max yerine pts.toml [release] ayarlari kullaniliyor.\n";
+                releaseMode = true;
+                releaseMax = false;
+                pgoGenerate = false;
+                pgoUsePath = tomlConfig->pgoProfile.value_or(fs::path{});
+            }
+        }
+        if (pgoGenerate && !pgoUsePath.empty())
+            throw std::runtime_error("--pgo-generate ve --pgo-use ayni derlemede kullanilamaz.");
+        if (iosMode) throw std::runtime_error("--ios/--ıos IPA derlemesi Windows'ta kullanilamaz; macOS ve Xcode gereklidir.");
+        if (androidMode && debugMode)
+            throw std::runtime_error("--debug su anda yalnizca Windows x64 ciktilarinda desteklenir.");
+        if (androidMode && (pgoGenerate || !pgoUsePath.empty()))
+            throw std::runtime_error("PGO su anda Windows x64 hedefinde desteklenir; Android derlemesi degistirilmeden birakildi.");
+        if (androidMode && windowed) throw std::runtime_error("--android ile --windowed kullanilamaz; Android uygulamasi kendi penceresinde calisir.");
+        if (androidMode && portableMode) throw std::runtime_error("--portable yalnizca Windows x64 --release ciktisi icin kullanilabilir.");
         if (portableMode && !releaseMode) throw std::runtime_error("--portable secenegi --release ile birlikte kullanilmali.");
-        if (!releaseMode) configureZigCacheDefaults();
+        if (androidMode) outputPath.replace_extension(L".apk");
+        else outputPath.replace_extension(L".exe");
+        fs::path absoluteOutput = fs::absolute(outputPath);
+        configureZigCacheDefaults();
         std::ifstream input(sourcePath, std::ios::binary);
         if (!input) throw std::runtime_error("Kaynak dosyasi acilamadi: " + sourcePath.string());
         std::string source((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
         diagnosticSource = source;
         Lexer lexer(source);
+        std::vector<Token> sourceTokens=lexer.scan();
+        scanForMaliciousCode(sourceTokens);
         DWORD pid = GetCurrentProcessId();
         fs::path tempDir = fs::temp_directory_path() /
             ("prcyteras_" + std::to_string(pid) + "_" + std::to_string(GetTickCount64()));
         fs::create_directories(tempDir);
-        NativeIRParser parser(lexer.scan(), sourcePath, releaseMode);
-        std::string generated = applyReleaseIRHints(parser.parse(windowed), releaseMode);
+        NativeIRParser parser(std::move(sourceTokens), sourcePath, releaseMode, debugMode, testExecutionMode);
+        std::string generated = applyReleaseIRHints(parser.parse(windowed, androidMode ? "aarch64-linux-android" : "x86_64-w64-windows-gnu"), releaseMode);
+        std::string pcyOptimizedIR,pcySummary,pcyError;
+        if(!pcy_optimize_llvm_ir(generated,pcyOptimizedIR,pcySummary,pcyError))
+            throw std::runtime_error("PCY LLVM IR optimizasyonu basarisiz: "+pcyError);
+        generated=std::move(pcyOptimizedIR);
+        std::cout<<"PCY LLVM IR ("<<(releaseMode?"--release":"normal")<<"): "<<pcySummary<<"\n";
         fs::path tempSource = tempDir / L"main.ll";
         {
             std::ofstream ir(tempSource, std::ios::binary | std::ios::trunc);
@@ -3000,27 +6323,339 @@ int wmain(int argc, wchar_t** argv) {
         const DWORD irDumpLength=GetEnvironmentVariableW(L"PRCYTERAS_DUMP_IR",irDumpPath.data(),static_cast<DWORD>(irDumpPath.size()));
         if(irDumpLength>0&&irDumpLength<irDumpPath.size())
             fs::copy_file(tempSource,fs::path(std::wstring(irDumpPath.data(),irDumpLength)),fs::copy_options::overwrite_existing);
+        const fs::path originalGeneratedIR = tempSource;
         const fs::path executableDirectory = fs::path(executablePath()).parent_path();
-        fs::path compiler;
+        fs::path compiler = executableDirectory / L"zig" / L"zig.exe";
+        fs::path ltoCompiler;
+        fs::path ucrtRoot;
+        fs::path ucrtGccLib;
+        bool useNativeLto = false;
         fs::path optTool;
         fs::path pollyPlugin;
-        fs::path llvmSysroot;
-        if (releaseMode) {
+        fs::path configuredCompiler;
+        const bool tomlReleaseActive = tomlConfig && tomlConfig->hasRelease;
+        bool configuredOptTool = tomlReleaseActive && tomlConfig->optTool.has_value();
+        bool configuredPasses = tomlReleaseActive && tomlConfig->passes.has_value();
+        bool configuredFlags = tomlReleaseActive && tomlConfig->flags.has_value();
+        bool configuredReleaseTools = configuredOptTool || (tomlReleaseActive && tomlConfig->compiler.has_value());
+        std::vector<std::wstring> releaseFlags;
+        std::wstring configuredPassPipeline;
+        bool forceZigFallback = false;
+        if (tomlReleaseActive) {
+            if (tomlConfig->flags) {
+                for (const std::string& flag : *tomlConfig->flags)
+                    releaseFlags.push_back(tomlUtf8Path(flag).wstring());
+            }
+            if (tomlConfig->passes) {
+                for (const std::string& pass : *tomlConfig->passes) {
+                    if (!configuredPassPipeline.empty()) configuredPassPipeline += L",";
+                    configuredPassPipeline += tomlUtf8Path(pass).wstring();
+                }
+            }
+            if (androidMode && (configuredOptTool || configuredPasses ||
+                                (tomlConfig->compiler && !tomlConfig->compiler->empty()) || configuredFlags))
+                throw std::runtime_error("ozel [release] araclari/passes/flags su anda yalnizca Windows x64 derlemesinde desteklenir.");
+        }
+        const bool hadTomlReleaseOverrides = tomlReleaseActive &&
+            (configuredReleaseTools || configuredPasses || configuredFlags || tomlConfig->pgoProfile.has_value());
+        if (!fs::exists(compiler)) throw std::runtime_error("LLVM arac zinciri bulunamadi. PRCYTERAS kurulumunu onarin.");
+        if (androidMode && releaseMode) {
             const fs::path llvmDirectory = executableDirectory / L"llvm";
-            compiler = llvmDirectory / L"bin" / L"clang++.exe";
             optTool = llvmDirectory / L"bin" / L"opt.exe";
             pollyPlugin = llvmDirectory / L"bin" / L"prcyteras-polly.dll";
-            llvmSysroot = llvmDirectory / L"sysroot";
-            if (!fs::exists(compiler) || !fs::exists(optTool) || !fs::exists(pollyPlugin) ||
-                !fs::exists(llvmSysroot / L"include" / L"windows.h"))
-                throw std::runtime_error("--release icin LLVM/Polly arac zinciri eksik. PRCYTERAS kurulumunu onarin.");
-        } else {
-            compiler = executableDirectory / L"zig" / L"zig.exe";
-            if (!fs::exists(compiler)) throw std::runtime_error("LLVM arac zinciri bulunamadi. PRCYTERAS kurulumunu onarin.");
+            if (!fs::exists(optTool) || !fs::exists(pollyPlugin))
+                throw std::runtime_error("Android --release icin LLVM Polly araclari eksik. PRCYTERAS kurulumunu onarin.");
+        } else if (releaseMode) {
+            const fs::path llvmDirectory = executableDirectory / L"llvm";
+            const fs::path candidateOpt = llvmDirectory / L"bin" / L"opt.exe";
+            const fs::path candidatePolly = llvmDirectory / L"bin" / L"prcyteras-polly.dll";
+            ltoCompiler = llvmDirectory / L"bin" / L"clang++.exe";
+            if (fs::exists(candidateOpt)) optTool = candidateOpt;
+            if (!optTool.empty() && fs::exists(candidatePolly)) {
+                pollyPlugin = candidatePolly;
+            }
+            std::vector<fs::path> ucrtCandidates;
+            std::vector<wchar_t> msysRoot(32768);
+            const DWORD msysRootLength = GetEnvironmentVariableW(L"PRCYTERAS_MSYS2_ROOT", msysRoot.data(),
+                static_cast<DWORD>(msysRoot.size()));
+            if (msysRootLength > 0 && msysRootLength < msysRoot.size())
+                ucrtCandidates.push_back(fs::path(std::wstring(msysRoot.data(), msysRootLength)) / L"ucrt64");
+            ucrtCandidates.emplace_back(L"C:/msys64/ucrt64");
+            for (const fs::path& candidate : ucrtCandidates) {
+                const fs::path gccRoot = candidate / L"lib" / L"gcc" / L"x86_64-w64-mingw32";
+                if (!fs::exists(candidate / L"include" / L"c++") ||
+                    !fs::exists(candidate / L"lib" / L"libstdc++.a") ||
+                    !fs::exists(candidate / L"lib" / L"libwinpthread.a") ||
+                    !fs::exists(gccRoot)) continue;
+                std::error_code versionError;
+                fs::path newestGcc;
+                for (const auto& entry : fs::directory_iterator(gccRoot, versionError)) {
+                    if (!entry.is_directory()) continue;
+                    if (newestGcc.empty() || entry.path().filename().wstring() > newestGcc.filename().wstring())
+                        newestGcc = entry.path();
+                }
+                if (versionError || newestGcc.empty() || !fs::exists(newestGcc / L"libgcc.a")) continue;
+                ucrtRoot = candidate;
+                ucrtGccLib = newestGcc;
+                break;
+            }
+            useNativeLto = fs::exists(ltoCompiler) && !ucrtRoot.empty();
+            if (releaseMode && !useNativeLto)
+                std::wcerr << L"Not: UCRT64/LLVM 23 LTO araclari bulunamadi; Full LTO/LLD kullanilamayacak, Zig/LLVM -O3 yedek yolu kullanilacak.\n";
+        }
+        if (releaseMode && tomlReleaseActive) {
+            if (tomlConfig->optTool) {
+                if (fs::is_regular_file(*tomlConfig->optTool)) optTool = *tomlConfig->optTool;
+                else {
+                    std::wcerr << L"Uyari: pts.toml opt_tool bulunamadi; Zig/LLVM -O3 yedek yolu kullanilacak: "
+                               << tomlConfig->optTool->wstring() << L"\n";
+                    forceZigFallback = true;
+                }
+            }
+            if (tomlConfig->compiler) {
+                if (fs::is_regular_file(*tomlConfig->compiler)) configuredCompiler = *tomlConfig->compiler;
+                else {
+                    std::wcerr << L"Uyari: pts.toml compiler bulunamadi; Zig/LLVM -O3 yedek yolu kullanilacak: "
+                               << tomlConfig->compiler->wstring() << L"\n";
+                    forceZigFallback = true;
+                }
+                if (!configuredCompiler.empty()) {
+                    ltoCompiler = configuredCompiler;
+                    useNativeLto = !ucrtRoot.empty();
+                }
+            }
+            if (configuredPasses && optTool.empty()) {
+                std::wcerr << L"Uyari: pts.toml passes icin LLVM opt araci bulunamadi; Zig/LLVM -O3 yedek yolu kullanilacak.\n";
+                forceZigFallback = true;
+            }
+            if (forceZigFallback) {
+                configuredCompiler.clear();
+                useNativeLto = false;
+                optTool.clear();
+                pollyPlugin.clear();
+                releaseFlags.clear();
+                configuredPassPipeline.clear();
+                pgoUsePath.clear();
+                pgoGenerate = false;
+            }
+        }
+        bool openmpRuntimeAvailable=releaseMode&&useNativeLto&&
+            fs::exists(ucrtRoot/L"lib"/L"libgomp.a");
+        const bool hasGeneratedLoops=generated.find("!llvm.loop")!=std::string::npos;
+        bool enablePollyParallel=openmpRuntimeAvailable&&hasGeneratedLoops&&!pollyPlugin.empty();
+        bool enableThreadedListReduction=openmpRuntimeAvailable&&
+            generated.find("call i64 @pts_list_sum_i64_slot(")!=std::string::npos;
+        bool enableOpenMP=enablePollyParallel||enableThreadedListReduction;
+        fs::path pgoNativeObject;
+        auto enterZigFallback = [&](const std::string& reason) {
+            if (!reason.empty())
+                std::cerr << "Uyari: " << reason << "; Zig/LLVM -O3 yedek yoluna geciliyor.\n";
+            forceZigFallback = true;
+            configuredCompiler.clear();
+            configuredOptTool = false;
+            configuredPasses = false;
+            configuredFlags = false;
+            configuredReleaseTools = false;
+            useNativeLto = false;
+            optTool.clear();
+            pollyPlugin.clear();
+            releaseFlags.clear();
+            configuredPassPipeline.clear();
+            pgoUsePath.clear();
+            pgoGenerate = false;
+            pgoGeneratePath.clear();
+            pgoNativeObject.clear();
+            tempSource = originalGeneratedIR;
+            openmpRuntimeAvailable = false;
+            enablePollyParallel = false;
+            enableThreadedListReduction = false;
+            enableOpenMP = false;
+        };
+        if (forceZigFallback) enterZigFallback({});
+        if (releaseMode && !tomlReleaseActive && !forceZigFallback && !pgoGenerate && pgoUsePath.empty()) {
+            const fs::path defaultProfile = executableDirectory / L"profiles" / L"default.profdata";
+            if (fs::exists(defaultProfile)) pgoUsePath = defaultProfile;
+            else if (releaseMax) std::wcout << L"Not: PGO profili yok; Full LTO ve sabit optimizasyonlarla devam edilecek.\n";
+            else std::wcout << L"Not: varsayilan PGO profili yok; PGO icin --pgo-use=<profdata> verin.\n";
+        }
+        const std::wstring windowsOptTargetArgs = L"-mtriple=x86_64-w64-windows-gnu -mcpu=" +
+            std::wstring(portableMode ? L"x86-64" : L"native");
+        if (!pgoUsePath.empty()) {
+            pgoUsePath = fs::absolute(pgoUsePath);
+            if (!fs::exists(pgoUsePath)) throw std::runtime_error("PGO profili bulunamadi: " + pgoUsePath.string());
+        }
+        if (pgoGenerate) {
+            pgoGeneratePath = absoluteOutput;
+            pgoGeneratePath.replace_extension(L".profraw");
+        }
+        fs::path mimallocInclude;
+        fs::path mimallocLibrary;
+        if (releaseMode && !androidMode) {
+            const fs::path mimallocRoot = executableDirectory / L"mimalloc";
+            const fs::path header = mimallocRoot / L"include" / L"mimalloc-new-delete.h";
+            const std::array<fs::path, 4> candidates = {
+                mimallocRoot / L"lib" / L"mimalloc.lib",
+                mimallocRoot / L"lib" / L"mimalloc-static.lib",
+                mimallocRoot / L"lib" / L"libmimalloc.a",
+                mimallocRoot / L"lib" / L"libmimalloc-static.a"
+            };
+            if (fs::exists(header)) {
+                for (const auto& candidate : candidates) {
+                    if (fs::exists(candidate)) { mimallocInclude = header.parent_path(); mimallocLibrary = candidate; break; }
+                }
+            }
+        }
+        const bool customOptPipeline = configuredPasses || configuredOptTool;
+        if (releaseMode && !forceZigFallback && !androidMode && !pgoGenerate && pgoUsePath.empty() &&
+            !optTool.empty() && (customOptPipeline || !pollyPlugin.empty())) {
+            const fs::path optimizedIR = tempDir / L"main.windows.optimized.ll";
+            const bool pipelineRequestsPolly = configuredPasses &&
+                configuredPassPipeline.find(L"polly") != std::wstring::npos;
+            const bool loadPollyPlugin = !pollyPlugin.empty() &&
+                (!customOptPipeline || pipelineRequestsPolly);
+            const std::wstring passPipeline = configuredPasses ? configuredPassPipeline :
+                (configuredOptTool ? L"default<O3>" : L"default<O3>,polly");
+            std::wstring optArgs;
+            if (loadPollyPlugin)
+                optArgs += quoteArg(L"-load-pass-plugin=" + pollyPlugin.wstring()) + L" ";
+            optArgs += windowsOptTargetArgs + L" ";
+            if (!customOptPipeline || pipelineRequestsPolly)
+                optArgs += L"-polly -polly-vectorizer=stripmine ";
+            if (enablePollyParallel && (!customOptPipeline || pipelineRequestsPolly))
+                optArgs += L"-polly-parallel -polly-omp-backend=GNU ";
+            optArgs += L"-passes=" + passPipeline + L" " +
+                quoteArg(tempSource.wstring()) + L" -S -o " + quoteArg(optimizedIR.wstring());
+            DWORD optCode = 1;
+            try {
+                optCode = runProcess(optTool.wstring(), optArgs);
+            } catch (const std::exception& error) {
+                std::cerr << "Uyari: pts.toml LLVM opt araci baslatilamadi: " << error.what() << "\n";
+            }
+            if (optCode == 0) {
+                tempSource = optimizedIR;
+                if (!customOptPipeline)
+                    std::wcout << L"Windows --release: Polly dongu iyilestirmeleri uygulandi.\n";
+            } else if (customOptPipeline) {
+                enterZigFallback("pts.toml LLVM opt/passes islemi basarisiz");
+            } else {
+                std::wcerr << L"Uyari: Polly bu IR icin calismadi; O3 derlemesiyle devam ediliyor.\n";
+            }
+        }
+        if (!pgoUsePath.empty() && pgoUsePath.extension() != L".profdata")
+            throw std::runtime_error("--pgo-use, llvm-profdata ile birlestirilmis .profdata dosyasi bekler.");
+        if (!pgoUsePath.empty()) {
+            if (!fs::exists(pgoUsePath)) throw std::runtime_error("PGO profdata dosyasi bulunamadi: " + pgoUsePath.string());
         }
         fs::path runtimeSource = executableDirectory / L"pts_runtime.cpp";
         if (!fs::exists(runtimeSource)) throw std::runtime_error("PRCYTERAS yerlesik calisma kutuphanesi bulunamadi. Kurulumu yenileyin.");
         fs::path iconResource = executableDirectory / L"pts.res";
+        const bool upstreamArgon2Used = parser.usedStandardLibraryModules().count("Argon2") != 0;
+        const fs::path argon2SourceRoot = installedPackagesRoot() / L"argon2" / L"upstream" /
+            L"phc-winner-argon2-f57e61e19229e23c4445b85494dbf7c07de721cb";
+        const fs::path argon2Source = argon2SourceRoot / L"src";
+        const fs::path argon2Library = argon2SourceRoot / L"lib" / L"libargon2.a";
+        const std::array<fs::path, 6> argon2Sources = {
+            argon2Source / L"argon2.c", argon2Source / L"core.c", argon2Source / L"blake2" / L"blake2b.c",
+            argon2Source / L"thread.c", argon2Source / L"encoding.c", argon2Source / L"ref.c"};
+        if (upstreamArgon2Used) {
+            if (androidMode)
+                throw std::runtime_error("PHC Argon2 upstream baglantisi su an Windows x64 derleme hedefi icindir; Android runtime destegi yok.");
+            if (!fs::is_regular_file(argon2SourceRoot / L"include" / L"argon2.h") || !fs::is_regular_file(argon2Library) ||
+                !std::all_of(argon2Sources.begin(), argon2Sources.end(), [](const fs::path& source) { return fs::is_regular_file(source); }))
+                throw std::runtime_error("Argon2 upstream kaynagi kurulu degil. Once pts cargo install argon2 calistirin.");
+        }
+
+        // PGO profile data is LLVM-version-specific. Zig 0.17 embeds Clang 22,
+        // while the shipped profiling tools are LLVM 23. Run PGO IR passes with
+        // the matching LLVM 23 tools; use Clang 23 for LTO when UCRT64 is present.
+        if (!forceZigFallback && (pgoGenerate ||
+            (!pgoUsePath.empty() && (!useNativeLto || configuredPasses || configuredOptTool)))) {
+            const fs::path llvmDirectory = executableDirectory / L"llvm";
+            const fs::path profileClang = llvmDirectory / L"bin" / L"clang.exe";
+            if (!fs::is_regular_file(profileClang) || optTool.empty()) {
+                if (tomlReleaseActive) {
+                    enterZigFallback("pts.toml PGO araci bulunamadi");
+                } else if (!fs::is_regular_file(profileClang)) {
+                    throw std::runtime_error("PGO icin LLVM profilleme araclari bulunamadi: llvm\\bin\\clang.exe gerekli.");
+                } else {
+                    throw std::runtime_error("PGO icin uyumlu llvm\\bin\\opt.exe gerekli.");
+                }
+            }
+
+            if (!forceZigFallback) {
+            const fs::path pgoInputIR = tempDir / (pgoGenerate ? L"main.pgo-instrumented.ll" : L"main.pgo-use.ll");
+            pgoNativeObject = tempDir / L"main.pgo.obj";
+            std::wstring pgoOptArgs;
+            const bool pgoUsesConfiguredPipeline = configuredPasses || configuredOptTool;
+            const std::wstring pgoPassPipeline = configuredPasses ? configuredPassPipeline : L"default<O3>";
+            if (pgoGenerate && useNativeLto) {
+                // Clang instruments every module at the Full-LTO link. Do not
+                // pre-instrument this IR with opt or the counters are duplicated.
+                pgoOptArgs = L"-passes=" + pgoPassPipeline;
+            } else if (pgoGenerate) {
+                pgoOptArgs = L"-passes=pgo-instr-gen," + pgoPassPipeline;
+            } else {
+                pgoOptArgs = L"-pgo-kind=pgo-instr-use-pipeline " +
+                    quoteArg(L"-profile-file=" + pgoUsePath.wstring()) + L" -passes=" + pgoPassPipeline;
+            }
+            const bool pgoPipelineRequestsPolly = configuredPasses &&
+                configuredPassPipeline.find(L"polly") != std::wstring::npos;
+            const bool loadPgoPolly = !pollyPlugin.empty() &&
+                (!pgoUsesConfiguredPipeline || pgoPipelineRequestsPolly);
+            if (loadPgoPolly) {
+                pgoOptArgs = quoteArg(L"-load-pass-plugin=" + pollyPlugin.wstring()) + L" " + pgoOptArgs;
+                if (!pgoUsesConfiguredPipeline)
+                    pgoOptArgs += L",polly -polly -polly-vectorizer=stripmine";
+                else if (pgoPipelineRequestsPolly)
+                    pgoOptArgs += L" -polly -polly-vectorizer=stripmine";
+                if(enablePollyParallel && (!pgoUsesConfiguredPipeline || pgoPipelineRequestsPolly))
+                    pgoOptArgs+=L" -polly-parallel -polly-omp-backend=GNU";
+            }
+            pgoOptArgs += L" " + windowsOptTargetArgs;
+            pgoOptArgs += L" -S " + quoteArg(tempSource.wstring()) + L" -o " + quoteArg(pgoInputIR.wstring());
+            DWORD pgoOptCode = 1;
+            try {
+                pgoOptCode = runProcess(optTool.wstring(), pgoOptArgs);
+            } catch (const std::exception& error) {
+                if (!tomlReleaseActive) throw;
+                std::cerr << "Uyari: pts.toml PGO opt araci baslatilamadi: " << error.what() << "\n";
+            }
+            if (pgoOptCode != 0) {
+                if (!tomlReleaseActive)
+                    throw std::runtime_error("LLVM PGO IR islemi basarisiz oldu; profil/arac surumlerini ve Polly eklentisini kontrol edin.");
+                enterZigFallback("pts.toml PGO LLVM opt islemi basarisiz");
+            }
+
+            if (!forceZigFallback && useNativeLto && !pgoGenerate && pgoUsesConfiguredPipeline)
+                pgoUsePath.clear();
+            if (!forceZigFallback && useNativeLto) {
+                // Keep PGO-bearing IR intact for Clang 23's LTO link so runtime
+                // functions can be optimized in the same link-time pipeline.
+                tempSource = pgoInputIR;
+                pgoNativeObject.clear();
+            } else if (!forceZigFallback) {
+                // The opt pipeline above performs release optimization. Keep
+                // codegen at O0 to preserve the CFG used for profile matching.
+                std::wstring profileCodegenArgs = L"-target x86_64-w64-windows-gnu -O0 -c ";
+                if (pgoGenerate)
+                    profileCodegenArgs += quoteArg(L"-fprofile-instr-generate=" + pgoGeneratePath.wstring()) + L" ";
+                if (releaseMode && !portableMode) profileCodegenArgs += L"-march=native -mtune=native ";
+                profileCodegenArgs += quoteArg(pgoInputIR.wstring()) + L" -o " + quoteArg(pgoNativeObject.wstring());
+                DWORD profileCodegen = 1;
+                try {
+                    profileCodegen = runProcess(profileClang.wstring(), profileCodegenArgs);
+                } catch (const std::exception& error) {
+                    if (!tomlReleaseActive) throw;
+                    std::cerr << "Uyari: pts.toml PGO kod araci baslatilamadi: " << error.what() << "\n";
+                }
+                if (profileCodegen != 0) {
+                    if (!tomlReleaseActive)
+                        throw std::runtime_error("LLVM PGO kod uretimi basarisiz oldu; arac ve profil surumlerini kontrol edin.");
+                    enterZigFallback("pts.toml PGO kod uretimi basarisiz");
+                }
+            }
+            }
+        }
 
         std::ifstream runtimeInput(runtimeSource, std::ios::binary);
         if (!runtimeInput) throw std::runtime_error("PRCYTERAS runtime kaynagi okunamadi.");
@@ -3029,6 +6664,7 @@ int wmain(int argc, wchar_t** argv) {
         std::ofstream visibility(runtimeVisibilityHeader, std::ios::binary | std::ios::trunc);
         if (!visibility) throw std::runtime_error("Runtime baglanti haritasi olusturulamadi.");
         visibility << "#pragma once\n";
+        visibility << "#define PTS_RELEASE_BUILD " << (releaseMode ? 1 : 0) << '\n';
         for (const std::string& module : stdlibNamespaces()) {
             const bool used = !releaseMode || parser.usedStandardLibraryModules().count(module) != 0;
             visibility << "#define PTS_MOD_USED_" << module << ' ' << (used ? 1 : 0) << '\n';
@@ -3036,6 +6672,7 @@ int wmain(int argc, wchar_t** argv) {
         const std::string apiMarker = "PTS_RUNTIME_API(";
         std::size_t apiPosition = 0;
         std::size_t apiCount = 0;
+        bool runtimeRequired = false;
         while ((apiPosition = runtimeText.find(apiMarker, apiPosition)) != std::string::npos) {
             const std::size_t nameStart = apiPosition + apiMarker.size();
             const std::size_t nameEnd = runtimeText.find(')', nameStart);
@@ -3052,81 +6689,133 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 irPosition += irName.size();
             }
-            visibility << "#define PTS_RUNTIME_USED_" << name << ' ' << (references > 1 ? 1 : 0) << '\n';
+            const bool used = references > 1;
+            runtimeRequired = runtimeRequired || used;
+            visibility << "#define PTS_RUNTIME_USED_" << name << ' ' << (used ? 1 : 0) << '\n';
             ++apiCount;
             apiPosition = nameEnd + 1;
         }
         visibility.close();
         if (apiCount == 0) throw std::runtime_error("Runtime API baglanti isaretleri bulunamadi.");
 
-        fs::path absoluteOutput = fs::absolute(outputPath);
         if (!absoluteOutput.parent_path().empty()) fs::create_directories(absoluteOutput.parent_path());
         DWORD result = 0;
-        if (releaseMode) {
-            const fs::path optimizedIR = tempDir / L"main.polly.ll";
-            const fs::path programObject = tempDir / L"main.o";
-            const fs::path runtimeObject = tempDir / L"pts_runtime.o";
-            const std::wstring pluginArgument = quoteArg(L"-load-pass-plugin=" + pollyPlugin.wstring());
-            const std::wstring sysrootArgument = quoteArg(L"--sysroot=" + llvmSysroot.wstring());
-            std::wstring optArgs = pluginArgument +
-                L" -polly -polly-vectorizer=stripmine -passes=default<O3>,polly " +
-                quoteArg(tempSource.wstring()) + L" -S -o " + quoteArg(optimizedIR.wstring());
-            std::wcout << L"PRCYTERAS: Polly LLVM optimizasyonu uygulaniyor...\n";
-            result = runProcess(optTool.wstring(), optArgs);
-            if (result != 0) {
+        if (androidMode) {
+            std::wcout << L"PTS Android ARM64 APK olusturuluyor...\n";
+            try {
+                result = buildAndroidApk(compiler, executableDirectory / L"pts_android_runtime.c",
+                    sourcePath, tempDir, absoluteOutput, generated, releaseMode, optTool, pollyPlugin);
+            } catch (...) {
                 std::error_code ignored;
                 fs::remove_all(tempDir, ignored);
-                return static_cast<int>(result);
-            }
-
-            std::wstring commonCompileArgs =
-                L"-target x86_64-w64-windows-gnu " + sysrootArgument +
-                L" -O3 -flto=full -ffunction-sections -fdata-sections";
-            if (!portableMode) commonCompileArgs += L" -march=native -mtune=native";
-            commonCompileArgs += L" -std=c++20 -static ";
-
-            std::wstring programArgs = commonCompileArgs +
-                L" -ffast-math -c " + quoteArg(optimizedIR.wstring()) +
-                L" -o " + quoteArg(programObject.wstring());
-            std::wcout << L"PRCYTERAS: PTS kodu Clang -O3 ve full LTO icin hazirlaniyor...\n";
-            result = runProcess(compiler.wstring(), programArgs);
-            if (result == 0) {
-                std::wstring runtimeArgs = commonCompileArgs +
-                    L" -I " + quoteArg(tempDir.wstring()) +
-                    L" -c " + quoteArg(runtimeSource.wstring()) +
-                    L" -o " + quoteArg(runtimeObject.wstring());
-                result = runProcess(compiler.wstring(), runtimeArgs);
-            }
-            if (result == 0) {
-                std::wstring linkArgs =
-                    L"-target x86_64-w64-windows-gnu " + sysrootArgument +
-                    L" -O3 -flto=full -fuse-ld=lld -Wl,--gc-sections -s -static";
-                if (!portableMode) linkArgs += L" -march=native -mtune=native";
-                linkArgs += L" " + quoteArg(programObject.wstring()) +
-                    L" " + quoteArg(runtimeObject.wstring()) +
-                    (fs::exists(iconResource) ? L" " + quoteArg(iconResource.wstring()) : L"") +
-                    L" -lgdi32 -luser32 -lwinmm -lmsimg32 -ld3d11 -ldxgi -ld3dcompiler_47 -lwindowscodecs -lole32 -loleaut32 -luuid -lmfplat -lmfreadwrite -lmfuuid -lshell32 -ladvapi32 -lbcrypt -lwininet -lws2_32 -liphlpapi -lcomdlg32";
-                if (windowed) linkArgs += L" -Wl,--subsystem=windows";
-                linkArgs += L" -o " + quoteArg(absoluteOutput.wstring());
-                std::wcout << L"PRCYTERAS: Clang full LTO ile native EXE olusturuluyor...\n";
-                result = runProcess(compiler.wstring(), linkArgs);
+                throw;
             }
         } else {
-            std::wstring args = L"c++ -target x86_64-windows-gnu -O3 -I " +
-                quoteArg(tempDir.wstring()) +
-                L" -std=c++20 -static -lgdi32 -luser32 -lwinmm -lmsimg32 -ld3d11 -ldxgi -ld3dcompiler_47 -lwindowscodecs -lole32 -loleaut32 -luuid -lmfplat -lmfreadwrite -lmfuuid -lshell32 -ladvapi32 -lbcrypt -lwininet -lws2_32 -liphlpapi -lcomdlg32 ";
-            if (windowed) args += L"-Wl,--subsystem=windows ";
-            args += quoteArg(tempSource.wstring()) + L" " + quoteArg(runtimeSource.wstring()) +
-                (fs::exists(iconResource) ? L" " + quoteArg(iconResource.wstring()) : L"") +
-                L" -o " + quoteArg(absoluteOutput.wstring());
-            std::wcout << L"PRCYTERAS: " << sourcePath.wstring() << L" LLVM arka ucuyla native EXE'ye derleniyor...\n";
-            result = runProcess(compiler.wstring(), args);
+            fs::path finalCompiler = compiler;
+            auto buildCompilerArguments = [&](bool forceBuiltin) {
+                const bool nativeLto = useNativeLto && !forceBuiltin;
+                const bool directConfiguredCompiler = !configuredCompiler.empty() && !nativeLto && !forceBuiltin;
+                std::wstring args;
+                if (nativeLto) {
+                    finalCompiler = ltoCompiler;
+                    args = L"--target=x86_64-w64-windows-gnu --sysroot=" + quoteArg(ucrtRoot.generic_wstring()) +
+                        L" -stdlib=libstdc++ -B " + quoteArg((ucrtRoot / L"bin").generic_wstring()) +
+                        L" -L " + quoteArg((ucrtRoot / L"lib").generic_wstring()) +
+                        L" -L " + quoteArg(ucrtGccLib.generic_wstring()) +
+                        L" -fuse-ld=lld -std=c++20 -O3 -static -I " + quoteArg(tempDir.wstring()) +
+                        L" -lgdi32 -luser32 -lwinmm -lmsimg32 -ld3d11 -ldxgi -ld3dcompiler_47 -lwindowscodecs"
+                        L" -lole32 -loleaut32 -luuid -lmfplat -lmfreadwrite -lmfuuid -lshell32 -ladvapi32"
+                        L" -lbcrypt -lwininet -lws2_32 -liphlpapi -lcomdlg32 -flto=full ";
+                } else if (directConfiguredCompiler) {
+                    finalCompiler = configuredCompiler;
+                    args = L"-target x86_64-windows-gnu -O3 -I " + quoteArg(tempDir.wstring()) +
+                        L" -std=c++20 -static -lgdi32 -luser32 -lwinmm -lmsimg32 -ld3d11 -ldxgi -ld3dcompiler_47 -lwindowscodecs"
+                        L" -lole32 -loleaut32 -luuid -lmfplat -lmfreadwrite -lmfuuid -lshell32 -ladvapi32 -lbcrypt -lwininet -lws2_32 -liphlpapi -lcomdlg32 ";
+                } else {
+                    finalCompiler = compiler;
+                    args = L"c++ -target x86_64-windows-gnu -O3 -I " +
+                        quoteArg(tempDir.wstring()) +
+                        L" -std=c++20 -static -lgdi32 -luser32 -lwinmm -lmsimg32 -ld3d11 -ldxgi -ld3dcompiler_47 -lwindowscodecs -lole32 -loleaut32 -luuid -lmfplat -lmfreadwrite -lmfuuid -lshell32 -ladvapi32 -lbcrypt -lwininet -lws2_32 -liphlpapi -lcomdlg32 ";
+                }
+                if (releaseMode) {
+                    args += L"-fno-rtti ";
+                    args += debugMode?L"-fno-omit-frame-pointer ":L"-fomit-frame-pointer ";
+                    args += L"-ffunction-sections -fdata-sections -Wl,--gc-sections ";
+                    if (!debugMode) args += L"-Wl,-s ";
+                    if (!mimallocLibrary.empty() &&
+                        (!nativeLto || mimallocLibrary.extension() == L".a")) {
+                        args += L"-DPTS_USE_MIMALLOC=1 -I " + quoteArg(mimallocInclude.wstring()) + L" ";
+                    }
+                    if (debugMode) args += L"-g ";
+                }
+                if (upstreamArgon2Used)
+                    args += L"-DPTS_USE_UPSTREAM_ARGON2=1 -DARGON2_NO_THREADS -I " +
+                        quoteArg((argon2SourceRoot / L"include").wstring()) + L" -I " + quoteArg(argon2Source.wstring()) + L" ";
+                if (releaseMode && !portableMode)
+                    args += (nativeLto || directConfiguredCompiler)
+                        ? L"-march=native -mtune=native " : L"-mcpu=native ";
+                if(enableOpenMP && nativeLto)args+=L"-fopenmp=libgomp ";
+                if(enableThreadedListReduction && nativeLto)args+=L"-DPTS_RUNTIME_OPENMP=1 ";
+                if (windowed) args += (nativeLto || directConfiguredCompiler)
+                    ? L"-Wl,--subsystem,windows " : L"-Wl,--subsystem=windows ";
+                if (!pgoUsePath.empty() && nativeLto)
+                    args += quoteArg(L"-fprofile-instr-use=" + pgoUsePath.generic_wstring()) + L" ";
+                if (configuredFlags && !forceBuiltin)
+                    for (const std::wstring& flag : releaseFlags) args += quoteArg(flag) + L" ";
+                args += quoteArg(pgoNativeObject.empty() ? tempSource.wstring() : pgoNativeObject.wstring()) + L" ";
+                if (runtimeRequired) args += quoteArg(runtimeSource.wstring()) + L" ";
+                if (upstreamArgon2Used) args += quoteArg(argon2Library.wstring()) + L" ";
+                if (fs::exists(iconResource)) args += quoteArg(iconResource.wstring()) + L" ";
+                if (pgoGenerate && nativeLto)
+                    args += quoteArg(L"-fprofile-instr-generate=" + pgoGeneratePath.generic_wstring()) + L" ";
+                if (pgoGenerate && !nativeLto) {
+                    const fs::path profileRuntime = executableDirectory / L"llvm" / L"lib" / L"clang" /
+                        L"23" / L"lib" / L"windows" / L"libclang_rt.profile-x86_64.a";
+                    if (!fs::exists(profileRuntime))
+                        throw std::runtime_error("PGO profil runtime'i bulunamadi; PRCYTERAS llvm\\lib\\clang\\23 klasorunu denetleyin.");
+                    args += quoteArg(profileRuntime.wstring()) + L" ";
+                }
+                if (!mimallocLibrary.empty() &&
+                    (!nativeLto || mimallocLibrary.extension() == L".a"))
+                    args += quoteArg(mimallocLibrary.wstring()) + L" ";
+                if (nativeLto && (runtimeRequired||enableOpenMP)) args += L"-lwinpthread ";
+                args += L"-o " + quoteArg(absoluteOutput.wstring());
+                return args;
+            };
+            const wchar_t* optimizationLabel = !releaseMode ? L"LLVM arka ucuyla" :
+                (useNativeLto ? L"LLVM -O3 + Full LTO + LLD ile" : L"Zig/LLVM -O3 yedek yoluyla");
+            std::wcout << L"PRCYTERAS: " << sourcePath.wstring() << L" " << optimizationLabel
+                       << L" native EXE'ye derleniyor...\n";
+            if (releaseMode && pgoGenerate)
+                std::wcout << L"PGO olcum modu: programi farkli senaryolarda calistirin; ham profil " << pgoGeneratePath.wstring() << L" konumuna yazilir.\n";
+            if (releaseMode && !pgoUsePath.empty())
+                std::wcout << L"PGO profili kullaniliyor: " << pgoUsePath.wstring() << L"\n";
+            std::wstring args = buildCompilerArguments(false);
+            try {
+                result = runProcess(finalCompiler.wstring(), args);
+            } catch (const std::exception& error) {
+                if (!hadTomlReleaseOverrides || forceZigFallback) throw;
+                std::cerr << "Uyari: pts.toml derleyicisi baslatilamadi: " << error.what() << "\n";
+                result = 1;
+            }
+            if (result != 0 && hadTomlReleaseOverrides && !forceZigFallback) {
+                enterZigFallback("pts.toml release derlemesi hata koduyla sonlandi");
+                args = buildCompilerArguments(true);
+                try {
+                    result = runProcess(compiler.wstring(), args);
+                } catch (const std::exception& error) {
+                    throw std::runtime_error(std::string("Zig/LLVM -O3 yedek derlemesi baslatilamadi: ") + error.what());
+                }
+            }
         }
         std::error_code ignored;
         fs::remove_all(tempDir, ignored);
         if (result != 0) return static_cast<int>(result);
         std::wcout << L"Tamamlandi: " << absoluteOutput.wstring() << L"\n";
         return 0;
+    } catch (const MaliciousCodeError&) {
+        std::cerr << maliciousCodeDiagnostic << "\n";
+        return 1;
     } catch (const CompileError& e) {
         printDiagnostic(diagnosticSourcePath, diagnosticSource, e.what());
         return 1;
@@ -3135,3 +6824,4 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 }
+
