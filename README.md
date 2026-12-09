@@ -6,7 +6,6 @@
 
 PTS (PRCYTERAS) is a programming language and compiler for native Windows x64 programs. The `ornekler` folder contains the included `.pts` learning examples.
 fikriniz varsa veya bir hata ile karşılaşırsanız hemen iletişime geçin:PRCYTERAS@proton.me
-🚀 PRCYTERAS Beta 1.1
 
 ## Türkçe
 
@@ -31,4 +30,4 @@ Open a new Command Prompt or PowerShell window and build:
 
 Use `--release` for release builds, or `--release --portable` for release executables more suitable for different x64 processors. The installation's `ornekler` folder contains 88 `.pts` examples. `PTS-README-EN.txt` in this folder is the English quick-start guide.
 
-Release optimizations do not guarantee a speedup. Signed integer overflow is undefined, and fast-math can change floating-point results. The C++ runtime is compiled without fast-math to preserve IEEE floating-point behavior. Compiler diagnostics show the source line and location.
+Release optimizations do not guarantee a speedup. Signed integer overflow is undefined, and fast-math can change floating-point results. The C++ runtime is compiled without fast-math to preserve IEEE floating-point behavior. Compiler diagnostics show the source line and location and ıf there is an issue or you encounter an error, please get in touch immediately: PRCYTERAS@proton.me
