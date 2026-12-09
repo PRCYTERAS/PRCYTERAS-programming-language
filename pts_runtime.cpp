@@ -49,6 +49,8 @@
 #include <atomic>
 #include <cstdio>
 #include <chrono>
+#include <charconv>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -68,17 +70,28 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#if defined(PTS_USE_UPSTREAM_ARGON2)
+#include <argon2.h>
+#endif
+
+#if defined(PTS_USE_MIMALLOC)
+#include <mimalloc-new-delete.h>
+#endif
 
 #include "pts_runtime_visibility.h"
 
@@ -185,8 +198,8 @@ class TemporaryBoxPool {
 public:
     void* make(Value value) {
         std::size_t index;
-        if (freeIndices.empty()) index = used++;
-        else { index = freeIndices.back(); freeIndices.pop_back(); }
+        if (!freeIndices.empty()) [[likely]] { index = freeIndices.back(); freeIndices.pop_back(); }
+        else [[unlikely]] { index = used++; }
         Box* result = &at(index);
         result->poolIndex = index;
         result->pinCount = 0;
@@ -228,7 +241,7 @@ public:
             }
         }
         activeIndices.clear();
-        if (pinnedCount == 0) {
+        if (pinnedCount == 0) [[likely]] {
             freeIndices.clear();
             used = 0;
             if (blocks.size() > retainedBlockLimit) blocks.resize(retainedBlockLimit);
@@ -241,12 +254,233 @@ struct Object {
     std::vector<std::uint64_t> nativeFields;
     StringMap<Value> dynamicFields;
 };
-struct ListValue { std::vector<Value> values; std::vector<bool> active; bool flow = false; };
-struct Iterator { std::shared_ptr<ListValue> list; std::size_t index = 0; };
+class Int64Buffer {
+    std::int64_t* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t capacity_ = 0;
+    bool cacheAligned_ = false;
+
+    static constexpr std::size_t maxSize() noexcept {
+        return std::numeric_limits<std::size_t>::max()/sizeof(std::int64_t);
+    }
+
+    static std::int64_t* allocate(std::size_t capacity,bool& cacheAligned) {
+        if(capacity>maxSize())throw std::bad_array_new_length();
+        const std::size_t bytes=capacity*sizeof(std::int64_t);
+#if PTS_RELEASE_BUILD
+        cacheAligned=bytes>=64;
+#else
+        cacheAligned=false;
+#endif
+        if(cacheAligned)
+            return static_cast<std::int64_t*>(::operator new(bytes,std::align_val_t{64}));
+        return static_cast<std::int64_t*>(::operator new(bytes));
+    }
+
+    static void deallocate(std::int64_t* data,bool cacheAligned) noexcept {
+        if(!data)return;
+        if(cacheAligned)::operator delete(data,std::align_val_t{64});
+        else ::operator delete(data);
+    }
+
+public:
+    using iterator=std::int64_t*;
+    using const_iterator=const std::int64_t*;
+
+    Int64Buffer()=default;
+    Int64Buffer(const Int64Buffer& other) {
+        if(other.size_) {
+            reserve(other.size_);
+            std::copy_n(other.data_,other.size_,data_);
+            size_=other.size_;
+        }
+    }
+    Int64Buffer& operator=(const Int64Buffer& other) {
+        if(this==&other)return *this;
+        clear();
+        if(other.size_) {
+            reserve(other.size_);
+            std::copy_n(other.data_,other.size_,data_);
+            size_=other.size_;
+        }
+        return *this;
+    }
+    Int64Buffer(Int64Buffer&& other) noexcept
+        :data_(std::exchange(other.data_,nullptr)),size_(std::exchange(other.size_,0)),
+         capacity_(std::exchange(other.capacity_,0)),cacheAligned_(std::exchange(other.cacheAligned_,false)) {}
+    Int64Buffer& operator=(Int64Buffer&& other) noexcept {
+        if(this==&other)return *this;
+        deallocate(data_,cacheAligned_);
+        data_=std::exchange(other.data_,nullptr);
+        size_=std::exchange(other.size_,0);
+        capacity_=std::exchange(other.capacity_,0);
+        cacheAligned_=std::exchange(other.cacheAligned_,false);
+        return *this;
+    }
+    ~Int64Buffer(){deallocate(data_,cacheAligned_);}
+
+    std::size_t size() const noexcept{return size_;}
+    std::size_t max_size() const noexcept{return maxSize();}
+    bool empty() const noexcept{return size_==0;}
+    std::int64_t* data() noexcept{return data_;}
+    const std::int64_t* data() const noexcept{return data_;}
+    iterator begin() noexcept{return data_;}
+    const_iterator begin() const noexcept{return data_;}
+    iterator end() noexcept{return data_?data_+size_:nullptr;}
+    const_iterator end() const noexcept{return data_?data_+size_:nullptr;}
+    std::int64_t& operator[](std::size_t index) noexcept{return data_[index];}
+    const std::int64_t& operator[](std::size_t index) const noexcept{return data_[index];}
+    std::int64_t& back() noexcept{return data_[size_-1];}
+    const std::int64_t& back() const noexcept{return data_[size_-1];}
+
+    void reserve(std::size_t requested) {
+        if(requested<=capacity_)return;
+        if(requested>maxSize())throw std::length_error("List<int> exceeds maximum size.");
+        std::size_t grown=capacity_?capacity_+capacity_/2:8;
+        if(grown<capacity_||grown<requested)grown=requested;
+        bool newCacheAligned=false;
+        std::int64_t* replacement=allocate(grown,newCacheAligned);
+        if(size_)std::copy_n(data_,size_,replacement);
+        deallocate(data_,cacheAligned_);
+        data_=replacement;
+        capacity_=grown;
+        cacheAligned_=newCacheAligned;
+    }
+    void resize(std::size_t requested) {
+        if(requested>size_) {
+            reserve(requested);
+            std::fill(data_+size_,data_+requested,std::int64_t{});
+        }
+        size_=requested;
+    }
+    std::int64_t* resizeUninitialized(std::size_t requested) {
+        if(requested<size_)throw std::length_error("List<int> uninitialized resize cannot shrink.");
+        reserve(requested);
+        std::int64_t* first=data_+size_;
+        std::uninitialized_default_construct_n(first,requested-size_);
+        size_=requested;
+        return first;
+    }
+    void push_back(std::int64_t value) {
+        if(size_==capacity_)reserve(size_+1);
+        data_[size_++]=value;
+    }
+    void clear() noexcept{size_=0;}
+};
+struct ListValue {
+    std::vector<Value> values;
+    std::vector<bool> active;
+    bool flow = false;
+    bool int64Storage = false;
+    Int64Buffer int64Values;
+    bool int64RangeKnown = false;
+    std::int64_t int64RangeStart = 0;
+    std::int64_t int64RangeEnd = 0;
+};
+static std::uint64_t int64RangeCount(const ListValue& list) {
+    return static_cast<std::uint64_t>(list.int64RangeEnd)-
+        static_cast<std::uint64_t>(list.int64RangeStart);
+}
+static std::size_t listElementCount(const ListValue& list) {
+    if(!list.int64Storage)return list.values.size();
+    if(list.int64RangeKnown)return static_cast<std::size_t>(int64RangeCount(list));
+    return list.int64Values.size();
+}
+static std::int64_t int64ListElement(const ListValue& list,std::size_t index) {
+    if(list.int64RangeKnown)
+        return list.int64RangeStart+static_cast<std::int64_t>(index);
+    return list.int64Values[index];
+}
+static void materializeInt64Range(ListValue& list) {
+    if(!list.int64Storage||!list.int64RangeKnown)return;
+    const std::size_t count=listElementCount(list);
+    list.int64Values.reserve(count);
+    for(std::size_t index=0;index<count;++index)
+        list.int64Values.push_back(list.int64RangeStart+static_cast<std::int64_t>(index));
+    list.int64RangeKnown=false;
+}
+static bool listElementIsActive(const ListValue& list, std::size_t index) {
+    return index >= list.active.size() || list.active[index];
+}
+static void materializeIntList(ListValue& list) {
+    if (!list.int64Storage) return;
+    const std::size_t count=listElementCount(list);
+    list.values.reserve(count);
+    for(std::size_t index=0;index<count;++index)
+        list.values.emplace_back(int64ListElement(list,index));
+    list.int64Values.clear();
+    list.int64Storage = false;
+    list.int64RangeKnown = false;
+}
+static void ensureListActiveMask(ListValue& list) {
+    if (list.active.size() < listElementCount(list)) list.active.resize(listElementCount(list), true);
+}
+static void appendListValue(ListValue& list, Value value);
+static void appendListInt64(ListValue& list, std::int64_t value) {
+    if(list.int64RangeKnown)materializeInt64Range(list);
+    else list.int64RangeKnown=false;
+    if (list.int64Storage) {
+        if (list.active.empty()) {
+            list.int64Values.push_back(value);
+            return;
+        }
+        if (list.active.size() != list.int64Values.size())
+            list.active.resize(list.int64Values.size(), true);
+        list.int64Values.push_back(value);
+        list.active.push_back(true);
+        return;
+    }
+    appendListValue(list, Value{value});
+}
+static void appendListValue(ListValue& list, Value value) {
+    if (list.int64Storage) {
+        if (const auto* integer = std::get_if<std::int64_t>(&value)) {
+            appendListInt64(list, *integer);
+            return;
+        }
+        materializeIntList(list);
+    }
+    if (!list.active.empty() && list.active.size() != list.values.size())
+        list.active.resize(list.values.size(), true);
+    list.values.push_back(std::move(value));
+    if (!list.active.empty()) list.active.push_back(true);
+}
+static std::size_t activeListSize(const ListValue& list) {
+    if (list.active.empty()) return listElementCount(list);
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < listElementCount(list); ++i)
+        if (listElementIsActive(list, i)) ++count;
+    return count;
+}
+struct Iterator { std::shared_ptr<ListValue> list; std::size_t index = 0; Box currentValue; };
 struct Environment {
     StringMap<Value> values;
     std::shared_ptr<Object> self;
     Environment* parent = nullptr;
+    Environment* nextFree = nullptr;
+};
+class EnvironmentPool {
+    std::vector<std::unique_ptr<Environment>> storage;
+    Environment* freeHead = nullptr;
+public:
+    Environment* acquire() {
+        if (freeHead) {
+            Environment* result = freeHead;
+            freeHead = result->nextFree;
+            result->nextFree = nullptr;
+            return result;
+        }
+        storage.push_back(std::make_unique<Environment>());
+        return storage.back().get();
+    }
+    void release(Environment* value) noexcept {
+        if (!value) return;
+        value->values.clear();
+        value->self.reset();
+        value->parent = nullptr;
+        value->nextFree = freeHead;
+        freeHead = value;
+    }
 };
 using Function = void* (*)(void*, void**, int);
 struct IntegerFieldType { int bits = 0; bool isUnsigned = false; };
@@ -265,13 +499,54 @@ std::vector<std::unique_ptr<ArenaValue>>& arenasState() { static std::vector<std
 std::mutex& arenaMutexState() { static std::mutex value; return value; }
 Environment& globalEnvironmentState() { static Environment value; return value; }
 TemporaryBoxPool& temporaryValuesState() { static TemporaryBoxPool value; return value; }
+EnvironmentPool& environmentPoolState() { static thread_local EnvironmentPool value; return value; }
+std::optional<Value>& pendingExceptionState() { static thread_local std::optional<Value> value; return value; }
 std::mt19937& randomEngineState() { static std::mt19937 value(static_cast<unsigned int>(GetTickCount64())); return value; }
 
 void* box(Value value) {
     return temporaryValuesState().make(std::move(value));
 }
-Value valueOf(void* handle) { return handle ? static_cast<Box*>(handle)->value : Value{}; }
+Value valueOf(void* handle) {
+    Value value = handle ? static_cast<Box*>(handle)->value : Value{};
+    if (auto* list = std::get_if<std::shared_ptr<ListValue>>(&value); list && *list)
+        materializeIntList(**list);
+    return value;
+}
+const Value& valueRef(void* handle) noexcept {
+    static const Value nullValue{};
+    return handle ? static_cast<const Box*>(handle)->value : nullValue;
+}
 void* globalEnv() { return &globalEnvironmentState(); }
+bool parseIntegerPrefix(std::string_view text, std::int64_t& value, std::size_t& consumed, int base = 10) {
+    std::size_t offset = 0;
+    while (offset < text.size() && std::isspace(static_cast<unsigned char>(text[offset]))) ++offset;
+    if (offset < text.size() && text[offset] == '+') ++offset;
+    if (offset >= text.size()) return false;
+    const auto parsed = std::from_chars(text.data() + offset, text.data() + text.size(), value, base);
+    if (parsed.ec != std::errc{} || parsed.ptr == text.data() + offset) return false;
+    consumed = static_cast<std::size_t>(parsed.ptr - text.data());
+    return true;
+}
+bool parseDoublePrefix(std::string_view text, double& value, std::size_t& consumed) {
+    std::size_t offset = 0;
+    while (offset < text.size() && std::isspace(static_cast<unsigned char>(text[offset]))) ++offset;
+    if (offset < text.size() && text[offset] == '+') ++offset;
+    if (offset >= text.size()) return false;
+    const auto parsed = std::from_chars(text.data() + offset, text.data() + text.size(), value,
+                                        std::chars_format::general);
+    if (parsed.ec != std::errc{} || parsed.ptr == text.data() + offset) return false;
+    consumed = static_cast<std::size_t>(parsed.ptr - text.data());
+    return true;
+}
+template<class T>
+bool parseWholeNumber(std::string_view text, T& value) {
+    std::size_t consumed = 0;
+    if constexpr (std::is_same_v<T, std::int64_t>) {
+        return parseIntegerPrefix(text, value, consumed) && consumed == text.size();
+    } else {
+        return parseDoublePrefix(text, value, consumed) && consumed == text.size();
+    }
+}
 std::string stringOf(const Value& value) {
     if (const auto* item = std::get_if<std::string>(&value)) return *item;
     if (const auto* item = std::get_if<std::int64_t>(&value)) return std::to_string(*item);
@@ -287,7 +562,9 @@ double numberOf(const Value& value) {
     if (const auto* item = std::get_if<double>(&value)) return *item;
     if (const auto* item = std::get_if<bool>(&value)) return *item ? 1.0 : 0.0;
     if (const auto* item = std::get_if<std::string>(&value)) {
-        try { return std::stod(*item); } catch (...) { return 0.0; }
+        double parsed = 0.0;
+        std::size_t consumed = 0;
+        return parseDoublePrefix(*item, parsed, consumed) ? parsed : 0.0;
     }
     return 0.0;
 }
@@ -1159,12 +1436,12 @@ HDC engineBackBufferDC=nullptr;HBITMAP engineBackBufferBitmap=nullptr;HGDIOBJ en
 std::wstring& engineTextInputState() { static std::wstring value; return value; }
 int engineMouseWheel=0;
 int engineTargetFps = 60;
-std::wstring engineFontFace = L"Segoe UI";
+std::wstring& engineFontFaceState() { static std::wstring value = L"Segoe UI"; return value; }
 constexpr UINT ptsTrayCallbackMessage = WM_APP + 0x4A1;
 NOTIFYICONDATAW ptsTrayIconData{};
 HICON ptsTrayOwnedIcon = nullptr;
 bool ptsTrayIconAdded = false;
-std::string ptsTrayLastEvent;
+std::string& ptsTrayLastEventState() { static std::string value; return value; }
 struct EngineClockState {
     std::chrono::steady_clock::time_point frameStart = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastFrame = frameStart;
@@ -1226,10 +1503,10 @@ bool loadImage2D(const std::string& requestedPath,std::string& cacheKey) {
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == ptsTrayCallbackMessage) {
         const UINT event = LOWORD(lp);
-        if (event == WM_LBUTTONUP) ptsTrayLastEvent = "left_click";
-        else if (event == WM_LBUTTONDBLCLK) ptsTrayLastEvent = "double_click";
-        else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) ptsTrayLastEvent = "right_click";
-        else if (event == WM_MBUTTONUP) ptsTrayLastEvent = "middle_click";
+        if (event == WM_LBUTTONUP) ptsTrayLastEventState() = "left_click";
+        else if (event == WM_LBUTTONDBLCLK) ptsTrayLastEventState() = "double_click";
+        else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) ptsTrayLastEventState() = "right_click";
+        else if (event == WM_MBUTTONUP) ptsTrayLastEventState() = "middle_click";
         return 0;
     }
     if (message == WM_CLOSE) { windowRunning = false; DestroyWindow(hwnd); return 0; }
@@ -1246,7 +1523,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         for (const auto& c : drawCommandsState()) {
             COLORREF color = colorOf(c.color);
             if (c.kind == 2) {
-                auto text = wide(c.text); HFONT font = CreateFontW(-std::max(8,c.size),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,engineFontFace.c_str());
+                auto text = wide(c.text); HFONT font = CreateFontW(-std::max(8,c.size),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,engineFontFaceState().c_str());
                 HGDIOBJ old = SelectObject(dc,font); SetTextColor(dc,color); TextOutW(dc,c.x,c.y,text.c_str(),static_cast<int>(text.size())); SelectObject(dc,old); DeleteObject(font);
             } else if(c.kind==3) {
                 const auto image=engineImages2DState().find(c.text);if(image!=engineImages2DState().end()&&c.w>0&&c.h>0){const int sx=c.sw>0?c.sx:0,sy=c.sh>0?c.sy:0,sw=c.sw>0?c.sw:static_cast<int>(image->second.width),sh=c.sh>0?c.sh:static_cast<int>(image->second.height);BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};AlphaBlend(dc,c.x,c.y,c.w,c.h,image->second.dc,sx,sy,sw,sh,blend);}
@@ -1286,20 +1563,32 @@ void* callMethod(Value receiver, const std::string& name, void** args, int argc)
         if (classIt != classesState().end()) {
             auto method = classIt->second.methods.find(name);
             if (method != classIt->second.methods.end()) {
-                auto* env = new Environment(); env->self = *object; env->parent = &globalEnvironmentState();
-                return method->second(env,args,argc);
+                Environment env; env.self = *object; env.parent = &globalEnvironmentState();
+                return method->second(&env,args,argc);
             }
         }
     }
     if (auto list = std::get_if<std::shared_ptr<ListValue>>(&receiver)) {
         auto& value = **list;
-        if (name == "add" || name == "ekle") { value.values.push_back(argument(args,0)); value.active.push_back(true); return nullptr; }
-        if (name == "remove" || name == "sil") {
-            Value target = argument(args,0);
-            for (std::size_t i=0;i<value.values.size();++i) if(value.active[i] && binary("==",value.values[i],target)==Value(true)) { value.active[i]=false; break; }
+        if ((name == "reserve" || name == "kapasite_ayir") && argc == 1) {
+            const double requested=numberOf(argument(args,0));
+            const auto maxSize=value.int64Storage?value.int64Values.max_size():value.values.max_size();
+            if(requested>=0.0&&requested<static_cast<double>(maxSize)) {
+                const auto capacity=static_cast<std::size_t>(requested);
+                if(value.int64Storage)value.int64Values.reserve(std::max(capacity,listElementCount(value)));
+                else value.values.reserve(capacity);
+                if (!value.active.empty()) value.active.reserve(capacity);
+            }
             return nullptr;
         }
-        if (name == "size" || name == "boyut") { std::int64_t n=0; for(bool active:value.active) if(active) ++n; return box(n); }
+        if (name == "add" || name == "ekle") { appendListValue(value, argument(args,0)); return nullptr; }
+        if (name == "remove" || name == "sil") {
+            materializeIntList(value);
+            Value target = argument(args,0);
+            for (std::size_t i=0;i<value.values.size();++i) if(listElementIsActive(value,i) && binary("==",value.values[i],target)==Value(true)) { ensureListActiveMask(value); value.active[i]=false; break; }
+            return nullptr;
+        }
+        if (name == "size" || name == "boyut") return box(static_cast<std::int64_t>(activeListSize(value)));
     }
     return nullptr;
 }
@@ -1329,8 +1618,8 @@ void* engineCall(const std::string& name, void** args, int argc) {
     if(name=="set_target_fps"&&argc==1){engineTargetFps=std::clamp(argumentInt(args,0),0,1000);return nullptr;}
     if(name=="set_scan_count"&&argc==1){if(windowHandle){const std::wstring title=L"PRCYTERAS Guvenlik Merkezi - Taranan dosya: "+std::to_wstring(argumentInt(args,0));SetWindowTextW(windowHandle,title.c_str());}return nullptr;}
     if(name=="delta_time")return box(engineDeltaSeconds);
-    if(name=="set_font_face"&&argc==1){const std::wstring face=wide(argumentString(args,0));if(face.empty()||face.size()>64)return box(false);engineFontFace=face;return box(true);}
-    if(name=="font_face"&&argc==0)return box(utf8(engineFontFace));
+    if(name=="set_font_face"&&argc==1){const std::wstring face=wide(argumentString(args,0));if(face.empty()||face.size()>64)return box(false);engineFontFaceState()=face;return box(true);}
+    if(name=="font_face"&&argc==0)return box(utf8(engineFontFaceState()));
     if(name=="time_seconds")return box(std::chrono::duration<double>(std::chrono::steady_clock::now()-engineClockState().startTime).count());
     if(name=="window_width"||name=="window_height"){RECT r{};if(!windowHandle||!GetClientRect(windowHandle,&r))return box(std::int64_t{0});return box(static_cast<std::int64_t>(name=="window_width"?r.right-r.left:r.bottom-r.top));}
     if(name=="key_down"&&argc==1){if(windowHandle&&GetForegroundWindow()!=windowHandle)return box(false);const int key=ptsVirtualKey(argumentString(args,0));return box(key&&(GetAsyncKeyState(key)&0x8000));}
@@ -1550,21 +1839,19 @@ struct JsonReader {
         }
         const std::string token = text.substr(start, pos - start);
         if (token.find_first_of(".eE") == std::string::npos) {
-            try {
-                std::size_t used = 0;
-                const long long number = std::stoll(token, &used, 10);
-                if (used == token.size()) { out = static_cast<std::int64_t>(number); return true; }
-            } catch (...) {}
-        }
-        try {
+            std::int64_t integer = 0;
             std::size_t used = 0;
-            const double number = std::stod(token, &used);
-            if (used != token.size() || !std::isfinite(number)) return fail("gecersiz sayi");
-            out = number;
-            return true;
-        } catch (...) {
-            return fail("gecersiz sayi");
+            if (parseIntegerPrefix(token, integer, used, 10) && used == token.size()) {
+                out = integer;
+                return true;
+            }
         }
+        double number = 0.0;
+        std::size_t used = 0;
+        if (!parseDoublePrefix(token, number, used) || used != token.size() || !std::isfinite(number))
+            return fail("gecersiz sayi");
+        out = number;
+        return true;
     }
     bool parseValue(Value& out) {
         skip();
@@ -1717,6 +2004,7 @@ void* jsonCall(const std::string& op, void** args, int argc) {
         const auto* list = std::get_if<std::shared_ptr<ListValue>>(&container);
         std::size_t wanted = 0, physical = 0;
         if (!list || !jsonIndex(argument(args, 1), wanted) || !jsonListElement(**list, wanted, physical)) return box(false);
+        ensureListActiveMask(**list);
         (*list)->active[physical] = false;
         return box(true);
     }
@@ -1754,19 +2042,15 @@ void* jsonCall(const std::string& op, void** args, int argc) {
         const Value container = argument(args, 0);
         const auto* list = std::get_if<std::shared_ptr<ListValue>>(&container);
         if (!list || !*list) return nullptr;
-        (*list)->values.push_back(argument(args, 1));
-        (*list)->active.push_back(true);
+        appendListValue(**list, argument(args, 1));
         return box(container);
     }
     if ((op == "length" || op == "size" || op == "uzunluk") && argc == 1) {
         const Value container = argument(args, 0);
         if (const auto* text = std::get_if<std::string>(&container)) return box(static_cast<std::int64_t>(jsonCodePoints(*text)));
         if (const auto* object = std::get_if<std::shared_ptr<Object>>(&container)) return box(static_cast<std::int64_t>((*object)->dynamicFields.size()));
-        if (const auto* list = std::get_if<std::shared_ptr<ListValue>>(&container)) {
-            std::int64_t count = 0;
-            for (const bool active : (*list)->active) if (active) ++count;
-            return box(count);
-        }
+        if (const auto* list = std::get_if<std::shared_ptr<ListValue>>(&container))
+            return box(static_cast<std::int64_t>(activeListSize(**list)));
         return box(std::int64_t{0});
     }
     if ((op == "type" || op == "tur") && argc == 1) {
@@ -2225,8 +2509,7 @@ Value stdlibArray() {
 }
 void stdlibArrayAppend(Value& array, Value item) {
     if (auto* list = std::get_if<std::shared_ptr<ListValue>>(&array)) {
-        (*list)->values.push_back(std::move(item));
-        (*list)->active.push_back(true);
+        appendListValue(**list, std::move(item));
     }
 }
 bool stdlibIsObject(const Value& value) {
@@ -2486,23 +2769,28 @@ struct TomlParser {
         std::string number = token;
         number.erase(std::remove(number.begin(), number.end(), '_'), number.end());
         const bool isFloat = number.find('.') != std::string::npos || number.find('e') != std::string::npos || number.find('E') != std::string::npos;
-        try {
-            std::size_t used = 0;
-            if (!isFloat && number.size() > 2 && number[0] == '0' &&
-                (number[1] == 'x' || number[1] == 'X' || number[1] == 'o' || number[1] == 'O' || number[1] == 'b' || number[1] == 'B')) {
-                int base = 10;
-                if (number[1] == 'x' || number[1] == 'X') base = 16;
-                else if (number[1] == 'o' || number[1] == 'O') base = 8;
-                else base = 2;
-                const long long value = std::stoll(number.substr(2), &used, base);
-                if (used == number.size() - 2) { out = static_cast<std::int64_t>(value); return true; }
-            } else if (!isFloat) {
-                const long long value = std::stoll(number, &used, 10);
-                if (used == number.size()) { out = static_cast<std::int64_t>(value); return true; }
+        std::size_t used = 0;
+        std::int64_t integer = 0;
+        if (!isFloat && number.size() > 2 && number[0] == '0' &&
+            (number[1] == 'x' || number[1] == 'X' || number[1] == 'o' || number[1] == 'O' || number[1] == 'b' || number[1] == 'B')) {
+            int base = 10;
+            if (number[1] == 'x' || number[1] == 'X') base = 16;
+            else if (number[1] == 'o' || number[1] == 'O') base = 8;
+            else base = 2;
+            if (parseIntegerPrefix(std::string_view(number).substr(2), integer, used, base) && used == number.size() - 2) {
+                out = integer;
+                return true;
             }
-            const double value = std::stod(number, &used);
-            if (used == number.size()) { out = value; return true; }
-        } catch (...) {}
+        } else if (!isFloat && parseIntegerPrefix(number, integer, used, 10) && used == number.size()) {
+            out = integer;
+            return true;
+        }
+        double floating = 0.0;
+        used = 0;
+        if (parseDoublePrefix(number, floating, used) && used == number.size()) {
+            out = floating;
+            return true;
+        }
         out = token;
         return true;
     }
@@ -2877,16 +3165,10 @@ struct YamlParser {
             Value out;
             if (parseInlineMap(text, out)) return out;
         }
-        try {
-            std::size_t used = 0;
-            const long long integer = std::stoll(text, &used, 10);
-            if (used == text.size()) return static_cast<std::int64_t>(integer);
-        } catch (...) {}
-        try {
-            std::size_t used = 0;
-            const double number = std::stod(text, &used);
-            if (used == text.size()) return number;
-        } catch (...) {}
+        std::int64_t integer = 0;
+        if (parseWholeNumber(text, integer)) return integer;
+        double number = 0.0;
+        if (parseWholeNumber(text, number)) return number;
         return text;
     }
     Value parseBlockScalar(std::size_t& i, int parentIndent, const std::string& indicator) {
@@ -3489,9 +3771,7 @@ void* xmlCall(const std::string& op, void** args, int argc) {
     if ((op == "count" || op == "sayi") && argc == 1) {
         const Value* found = xmlElementField(argument(args, 0), "children");
         const auto* list = found ? std::get_if<std::shared_ptr<ListValue>>(found) : nullptr;
-        std::int64_t count = 0;
-        if (list && *list) for (const bool active : (*list)->active) if (active) ++count;
-        return box(count);
+        return box(static_cast<std::int64_t>(list && *list ? activeListSize(**list) : 0));
     }
     if ((op == "escape" || op == "kacis") && argc == 1) return box(xmlEscapeText(argumentString(args, 0)));
     if ((op == "unescape" || op == "kacis_coz") && argc == 1) return box(xmlDecodeEntities(argumentString(args, 0)));
@@ -6958,187 +7238,61 @@ void* jwtCall(const std::string& op, void** args, int argc) {
     }
     writeStderr("PRCYTERAS: Jwt."); writeStderr(op); writeStderr(" gecersiz.\n"); return nullptr;
 }
-// ben yaptım opencode - 2026-11-14 - argon2 (RFC 9106, Argon2id)
-struct OcBlake2b {
-    std::uint64_t h[8]; unsigned char buffer[128]; std::size_t used = 0; std::uint64_t total = 0; std::size_t outLength = 64;
-    static std::uint64_t rotate(std::uint64_t value, int bits) { return (value >> bits) | (value << (64 - bits)); }
-    void init(std::size_t length) {
-        static const std::uint64_t iv[8] = {0x6a09e667f3bcc908ULL,0xbb67ae8584caa73bULL,0x3c6ef372fe94f82bULL,0xa54ff53a5f1d36f1ULL,
-            0x510e527fade682d1ULL,0x9b05688c2b3e6c1fULL,0x1f83d9abfb41bd6bULL,0x5be0cd19137e2179ULL};
-        std::memcpy(h, iv, sizeof(h)); h[0] ^= 0x01010000ULL ^ static_cast<std::uint64_t>(length); outLength = length; used = 0; total = 0;
-    }
-    void compress(const unsigned char* block, bool last) {
-        static const unsigned char sigma[12][16] = {
-            {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},{14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3},
-            {11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4},{7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8},
-            {9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13},{2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9},
-            {12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11},{13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10},
-            {6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5},{10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0},
-            {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},{14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3}};
-        std::uint64_t m[16], v[16];
-        for (int i = 0; i < 16; ++i) { m[i] = 0; for (int b = 0; b < 8; ++b) m[i] |= static_cast<std::uint64_t>(block[i*8+b]) << (b*8); }
-        std::memcpy(v, h, sizeof(v)); std::memcpy(v+8, h, sizeof(v)/2);
-        v[12] ^= total; v[13] ^= 0; if (last) v[14] = ~v[14];
-        auto g = [&](int a, int b, int c, int d, std::uint64_t x, std::uint64_t y) {
-            v[a] = v[a] + v[b] + x; v[d] = rotate(v[d] ^ v[a], 32); v[c] += v[d]; v[b] = rotate(v[b] ^ v[c], 24);
-            v[a] = v[a] + v[b] + y; v[d] = rotate(v[d] ^ v[a], 16); v[c] += v[d]; v[b] = rotate(v[b] ^ v[c], 63);
-        };
-        for (int round = 0; round < 12; ++round) {
-            const auto& s = sigma[round];
-            g(0,4,8,12,m[s[0]],m[s[1]]); g(1,5,9,13,m[s[2]],m[s[3]]); g(2,6,10,14,m[s[4]],m[s[5]]); g(3,7,11,15,m[s[6]],m[s[7]]);
-            g(0,5,10,15,m[s[8]],m[s[9]]); g(1,6,11,12,m[s[10]],m[s[11]]); g(2,7,8,13,m[s[12]],m[s[13]]); g(3,4,9,14,m[s[14]],m[s[15]]);
-        }
-        for (int i = 0; i < 8; ++i) h[i] ^= v[i] ^ v[i+8];
-    }
-    void update(const unsigned char* data, std::size_t size) {
-        total += size;
-        while (size > 0) {
-            const std::size_t take = std::min<std::size_t>(128 - used, size);
-            std::memcpy(buffer + used, data, take); used += take; data += take; size -= take;
-            if (used == 128) { compress(buffer, false); used = 0; }
-        }
-    }
-    std::string finish() {
-        std::memset(buffer + used, 0, 128 - used); total += 128 - used;
-        compress(buffer, true);
-        std::string out(outLength, '\0');
-        for (std::size_t i = 0; i < outLength; ++i) out[i] = static_cast<char>((h[i/8] >> ((i%8)*8)) & 0xFF);
-        return out;
-    }
-};
-std::string ocBlake2b(const std::string& data, std::size_t length) {
-    OcBlake2b hash; hash.init(length); hash.update(reinterpret_cast<const unsigned char*>(data.data()), data.size()); return hash.finish();
-}
-std::string ocArgon2HPrime(const std::string& input, std::size_t length) {
-    std::string message; const std::uint32_t l = static_cast<std::uint32_t>(length);
-    for (int i = 0; i < 4; ++i) message.push_back(static_cast<char>((l >> (i*8)) & 0xFF));
-    message += input;
-    if (length <= 64) return ocBlake2b(message, length);
-    const std::size_t blocks = (length + 31) / 32;
-    const std::size_t rounds = blocks - 2;
-    std::string v = ocBlake2b(message, 64), out = v.substr(0, 32);
-    for (std::size_t i = 0; i < rounds; ++i) { v = ocBlake2b(v, 64); out += v.substr(0, 32); }
-    const std::size_t remaining = length - 32 * (rounds + 1);
-    if (remaining > 0) { v = ocBlake2b(v, remaining); out += v.substr(0, remaining); }
-    return out.substr(0, length);
-}
-std::uint64_t ocBlaMka(std::uint64_t x, std::uint64_t y) {
-    return x + y + 2ULL * (x & 0xFFFFFFFFULL) * (y & 0xFFFFFFFFULL);
-}
-void ocArgon2G(std::uint64_t* v) {
-    auto rotate = [](std::uint64_t value, int bits) { return (value >> bits) | (value << (64 - bits)); };
-    auto g = [&](int a, int b, int c, int d) {
-        v[a] = ocBlaMka(v[a], v[b]); v[d] = rotate(v[d] ^ v[a], 32);
-        v[c] = ocBlaMka(v[c], v[d]); v[b] = rotate(v[b] ^ v[c], 24);
-        v[a] = ocBlaMka(v[a], v[b]); v[d] = rotate(v[d] ^ v[a], 16);
-        v[c] = ocBlaMka(v[c], v[d]); v[b] = rotate(v[b] ^ v[c], 63);
-    };
-    g(0,4,8,12); g(1,5,9,13); g(2,6,10,14); g(3,7,11,15);
-    g(0,5,10,15); g(1,6,11,12); g(2,7,8,13); g(3,4,9,14);
-}
-void ocArgon2Permute(std::uint64_t* block) {
-    std::uint64_t temp[16];
-    for (int i = 0; i < 8; ++i) { std::memcpy(temp, block + i*16, sizeof(temp)); ocArgon2G(temp); std::memcpy(block + i*16, temp, sizeof(temp)); }
-    for (int i = 0; i < 8; ++i) {
-        for (int j = 0; j < 8; ++j) { temp[2*j] = block[2*i + j*16]; temp[2*j+1] = block[2*i + 1 + j*16]; }
-        ocArgon2G(temp);
-        for (int j = 0; j < 8; ++j) { block[2*i + j*16] = temp[2*j]; block[2*i + 1 + j*16] = temp[2*j+1]; }
-    }
-}
-std::string ocArgon2id(const std::string& password, const std::string& salt, int passes, int memoryKb, int lanes, std::size_t outLength) {
-    passes = std::clamp(passes, 1, 64); memoryKb = std::clamp(memoryKb, 8*lanes, 1048576); lanes = std::clamp(lanes, 1, 8);
-    const std::uint32_t p = static_cast<std::uint32_t>(lanes);
-    std::uint32_t memory = static_cast<std::uint32_t>(memoryKb);
-    memory = (memory / (4 * p)) * (4 * p);
-    const std::uint32_t laneLength = memory / p, segmentLength = laneLength / 4;
-    auto le32 = [](std::string& out, std::uint32_t value) { for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((value >> (i*8)) & 0xFF)); };
-    std::string h0Input; le32(h0Input, p); le32(h0Input, static_cast<std::uint32_t>(outLength)); le32(h0Input, memory);
-    le32(h0Input, static_cast<std::uint32_t>(passes)); le32(h0Input, 0x13); le32(h0Input, 2);
-    le32(h0Input, static_cast<std::uint32_t>(password.size())); h0Input += password;
-    le32(h0Input, static_cast<std::uint32_t>(salt.size())); h0Input += salt;
-    le32(h0Input, 0); le32(h0Input, 0);
-    const std::string h0 = ocBlake2b(h0Input, 64);
-    std::vector<std::vector<std::uint64_t>> blocks(static_cast<std::size_t>(memory), std::vector<std::uint64_t>(128, 0));
-    auto blockIndex = [&](std::uint32_t lane, std::uint32_t index) { return static_cast<std::size_t>(lane) * laneLength + index; };
-    auto fillBlock = [&](std::vector<std::uint64_t>& out, const std::vector<std::uint64_t>& prev, const std::vector<std::uint64_t>& ref, bool withXor) {
-        std::vector<std::uint64_t> r(128), z(128);
-        for (int i = 0; i < 128; ++i) { r[i] = prev[i] ^ ref[i]; z[i] = r[i]; }
-        ocArgon2Permute(z.data());
-        for (int i = 0; i < 128; ++i) out[i] = (withXor ? out[i] : 0ULL) ^ z[i] ^ r[i];
-    };
-    for (std::uint32_t lane = 0; lane < p; ++lane) {
-        for (std::uint32_t index = 0; index < 2; ++index) {
-            std::string input = h0; le32(input, index); le32(input, lane);
-            const std::string bytes = ocArgon2HPrime(input, 1024);
-            auto& block = blocks[blockIndex(lane, index)];
-            for (int i = 0; i < 128; ++i) { std::uint64_t value = 0; for (int b = 0; b < 8; ++b) value |= static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i*8+b])) << (b*8); block[i] = value; }
-        }
-    }
-    std::uint64_t zeroBlock[128] = {0}, inputBlock[128] = {0}, addressBlock[128] = {0};
-    auto nextAddresses = [&](std::uint64_t counter) {
-        std::memcpy(inputBlock, zeroBlock, sizeof(inputBlock)); inputBlock[6] = counter;
-        std::vector<std::uint64_t> tmp(inputBlock, inputBlock + 128);
-        std::vector<std::uint64_t> zero(128, 0); std::vector<std::uint64_t> out(128, 0); std::vector<std::uint64_t> addrOut(128, 0);
-        fillBlock(out, zero, tmp, false); fillBlock(addrOut, zero, out, false);
-        std::memcpy(addressBlock, addrOut.data(), sizeof(addressBlock));
-    };
-    for (std::uint32_t pass = 0; pass < static_cast<std::uint32_t>(passes); ++pass) {
-        for (std::uint32_t slice = 0; slice < 4; ++slice) {
-            for (std::uint32_t lane = 0; lane < p; ++lane) {
-                const bool independent = pass == 0 && slice < 2;
-                if (independent) nextAddresses(0);
-                for (std::uint32_t index = (pass == 0 && slice == 0) ? 2 : 0; index < segmentLength; ++index) {
-                    const std::uint32_t position = slice * segmentLength + index;
-                    const std::uint32_t prevIndex = position == 0 ? laneLength - 1 : position - 1;
-                    const auto& prev = blocks[blockIndex(lane, prevIndex)];
-                    std::uint64_t j1 = 0, j2 = 0;
-                    if (independent) {
-                        if (index % 128 == 0 && index != 0) nextAddresses(index / 128);
-                        j1 = addressBlock[index % 128] & 0xFFFFFFFFULL; j2 = (addressBlock[index % 128] >> 32) & 0xFFFFFFFFULL;
-                    } else { j1 = prev[0] & 0xFFFFFFFFULL; j2 = (prev[0] >> 32) & 0xFFFFFFFFULL; }
-                    std::uint32_t refLane = static_cast<std::uint32_t>(j2 % p);
-                    if (pass == 0 && slice == 0) refLane = lane;
-                    const bool sameLane = refLane == lane;
-                    std::uint32_t refArea = 0, start = 0;
-                    if (pass == 0) {
-                        if (slice == 0) { refArea = index - 1; start = 0; }
-                        else if (sameLane) { refArea = slice * segmentLength + index - 1; start = 0; }
-                        else { refArea = slice * segmentLength + (index == 0 ? static_cast<std::uint32_t>(-1) : 0); start = 0; }
-                    } else {
-                        if (sameLane) { refArea = laneLength - segmentLength + index - 1; start = (slice + 1) * segmentLength % laneLength; }
-                        else { refArea = laneLength - segmentLength + (index == 0 ? static_cast<std::uint32_t>(-1) : 0); start = (slice + 1) * segmentLength % laneLength; }
-                    }
-                    std::uint64_t relative = j1; relative = (relative * relative) >> 32; relative = refArea - 1 - ((refArea * relative) >> 32);
-                    const std::uint32_t refIndex = (start + static_cast<std::uint32_t>(relative)) % laneLength;
-                    auto& current = blocks[blockIndex(lane, position)];
-                    fillBlock(current, prev, blocks[blockIndex(refLane, refIndex)], pass > 0);
-                }
-            }
-        }
-    }
-    std::vector<std::uint64_t> finalBlock(128, 0);
-    for (std::uint32_t lane = 0; lane < p; ++lane) { const auto& block = blocks[blockIndex(lane, laneLength - 1)]; for (int i = 0; i < 128; ++i) finalBlock[i] ^= block[i]; }
-    std::string finalBytes(1024, '\0');
-    for (int i = 0; i < 128; ++i) for (int b = 0; b < 8; ++b) finalBytes[i*8+b] = static_cast<char>((finalBlock[i] >> (b*8)) & 0xFF);
-    return ocArgon2HPrime(finalBytes, outLength);
-}
+// Argon2 calls use the pinned PHC reference C implementation when installed.
 void* argon2Call(const std::string& op, void** args, int argc) {
+#if !defined(PTS_USE_UPSTREAM_ARGON2)
+    writeStderr("PRCYTERAS: Argon2 icin once pts cargo install argon2 calistirin.\n");
+    return nullptr;
+#else
+    auto derive = [&](const std::string& password, const std::string& salt, int passes, int memoryKb,
+                      int lanes, std::size_t outputLength, std::string& output) -> bool {
+        lanes = std::clamp(lanes, 1, 8);
+        passes = std::clamp(passes, 1, 64);
+        memoryKb = std::clamp(memoryKb, 8 * lanes, 1048576);
+        outputLength = std::clamp<std::size_t>(outputLength, 4, 128);
+        std::vector<unsigned char> raw(outputLength);
+        const int code = argon2id_hash_raw(static_cast<std::uint32_t>(passes),
+            static_cast<std::uint32_t>(memoryKb), static_cast<std::uint32_t>(lanes),
+            password.data(), password.size(), salt.data(), salt.size(), raw.data(), raw.size());
+        if (code != ARGON2_OK) {
+            writeStderr("PRCYTERAS Argon2 hatasi: ");
+            writeStderr(argon2_error_message(code));
+            writeStderr("\n");
+            return false;
+        }
+        output = ocHex(raw.data(), raw.size());
+        return true;
+    };
     if ((op == "hash" || op == "id" || op == "argon2id") && argc >= 2) {
-        const int passes = argc >= 3 ? argumentInt(args,2) : 3;
-        const int memory = argc >= 4 ? argumentInt(args,3) : 65536;
-        const int lanes = argc >= 5 ? argumentInt(args,4) : 1;
-        const int length = argc >= 6 ? argumentInt(args,5) : 32;
-        return box(ocHex(ocArgon2id(argumentString(args,0), argumentString(args,1), passes, memory, lanes, static_cast<std::size_t>(std::clamp(length, 4, 128)))));
+        const int passes = argc >= 3 ? argumentInt(args, 2) : 3;
+        const int memory = argc >= 4 ? argumentInt(args, 3) : 65536;
+        const int lanes = argc >= 5 ? argumentInt(args, 4) : 1;
+        const int length = argc >= 6 ? argumentInt(args, 5) : 32;
+        std::string result;
+        if (!derive(argumentString(args, 0), argumentString(args, 1), passes, memory, lanes,
+                    static_cast<std::size_t>(std::clamp(length, 4, 128)), result)) return nullptr;
+        return box(result);
     }
     if ((op == "verify" || op == "dogrula") && argc >= 3) {
-        const std::string expected = argumentString(args,2);
-        const int passes = argc >= 4 ? argumentInt(args,3) : 3;
-        const int memory = argc >= 5 ? argumentInt(args,4) : 65536;
-        const int lanes = argc >= 6 ? argumentInt(args,5) : 1;
-        const std::string actual = ocHex(ocArgon2id(argumentString(args,0), argumentString(args,1), passes, memory, lanes, expected.size()/2));
-        return box(actual == expected);
+        const std::string expectedInput = argumentString(args, 2);
+        if (expectedInput.size() < 8 || expectedInput.size() > 256 || (expectedInput.size() & 1)) return box(false);
+        std::string expected = expectedInput;
+        std::transform(expected.begin(), expected.end(), expected.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!std::all_of(expected.begin(), expected.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) return box(false);
+        const int passes = argc >= 4 ? argumentInt(args, 3) : 3;
+        const int memory = argc >= 5 ? argumentInt(args, 4) : 65536;
+        const int lanes = argc >= 6 ? argumentInt(args, 5) : 1;
+        std::string actual;
+        if (!derive(argumentString(args, 0), argumentString(args, 1), passes, memory, lanes,
+                    expected.size() / 2, actual)) return box(false);
+        unsigned char difference = 0;
+        for (std::size_t i = 0; i < actual.size(); ++i)
+            difference |= static_cast<unsigned char>(actual[i] ^ expected[i]);
+        return box(difference == 0);
     }
     writeStderr("PRCYTERAS: Argon2."); writeStderr(op); writeStderr(" gecersiz.\n"); return nullptr;
+#endif
 }
 
 // ben yaptım opencode - 2026-11-14 - zip-archive (gercek DEFLATE)
@@ -8926,7 +9080,14 @@ struct OcSqliteApi {
     int (*busy_timeout)(sqlite3*, int) = nullptr;
     const char* (*libversion)() = nullptr;
     bool load() {
-        module = LoadLibraryW(L"winsqlite3.dll");
+        std::vector<wchar_t> localAppData(32768);
+        const DWORD localLength = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData.data(), static_cast<DWORD>(localAppData.size()));
+        if (localLength > 0 && localLength < localAppData.size()) {
+            const fs::path upstreamDll = fs::path(std::wstring(localAppData.data(), localLength)) /
+                L"PRCYTERAS" / L"packages" / L"sqlite" / L"sqlite3.dll";
+            module = LoadLibraryW(upstreamDll.c_str());
+        }
+        if (!module) module = LoadLibraryW(L"winsqlite3.dll");
         if (!module) module = LoadLibraryW(L"sqlite3.dll");
         if (!module) return false;
         auto get = [&](const char* name) { return GetProcAddress(module, name); };
@@ -10882,8 +11043,8 @@ void* trayIconCall(const std::string& op, void** args, int argc) {
         return box(Shell_NotifyIconW(NIM_MODIFY, &ptsTrayIconData) != FALSE);
     }
     if ((op == "poll_event" || op == "olay_al") && argc == 0) {
-        std::string event = std::move(ptsTrayLastEvent);
-        ptsTrayLastEvent.clear();
+        std::string event = std::move(ptsTrayLastEventState());
+        ptsTrayLastEventState().clear();
         return box(std::move(event));
     }
     if ((op == "remove" || op == "kaldir") && argc == 0) {
@@ -11101,24 +11262,51 @@ void* stdlibCall(const std::string& module, const std::string& op, void** args, 
 extern "C" {
 PTS_RUNTIME_API(pts_bootstrap) void pts_bootstrap() { }
 PTS_RUNTIME_API(pts_global_env) void* pts_global_env() { return globalEnv(); }
-PTS_RUNTIME_API(pts_env_create) void* pts_env_create(void* parent, void* self) { auto* env=new Environment();env->parent=static_cast<Environment*>(parent);if(self)env->self=std::get<std::shared_ptr<Object>>(valueOf(self));return env; }
+PTS_RUNTIME_API(pts_env_create) void* pts_env_create(void* parent, void* self) { auto* env=environmentPoolState().acquire();env->parent=static_cast<Environment*>(parent);if(self)env->self=std::get<std::shared_ptr<Object>>(valueOf(self));return env; }
+PTS_RUNTIME_API(pts_env_destroy) void pts_env_destroy(void* handle) noexcept { environmentPoolState().release(static_cast<Environment*>(handle)); }
 PTS_RUNTIME_API(pts_arg) void* pts_arg(void** args,int index) { return args && index>=0 ? args[index] : nullptr; }
-PTS_RUNTIME_API(pts_as_int) std::int64_t pts_as_int(void* value) { return static_cast<std::int64_t>(numberOf(valueOf(value))); }
-PTS_RUNTIME_API(pts_as_uint) std::uint64_t pts_as_uint(void* value) {
-    const Value v = valueOf(value);
+PTS_RUNTIME_API(pts_as_int) std::int64_t pts_as_int(void* value) noexcept { return static_cast<std::int64_t>(numberOf(valueRef(value))); }
+PTS_RUNTIME_API(pts_as_uint) std::uint64_t pts_as_uint(void* value) noexcept {
+    const Value& v = valueRef(value);
     if (const auto* item = std::get_if<std::uint64_t>(&v)) return *item;
     if (const auto* item = std::get_if<std::int64_t>(&v)) return static_cast<std::uint64_t>(*item);
     if (const auto* item = std::get_if<double>(&v)) return static_cast<std::uint64_t>(std::max(0.0, *item));
     return 0;
 }
-PTS_RUNTIME_API(pts_as_float) double pts_as_float(void* value) { return numberOf(valueOf(value)); }
-PTS_RUNTIME_API(pts_as_bool) bool pts_as_bool(void* value) { return truthy(valueOf(value)); }
+PTS_RUNTIME_API(pts_as_float) double pts_as_float(void* value) noexcept { return numberOf(valueRef(value)); }
+PTS_RUNTIME_API(pts_as_bool) bool pts_as_bool(void* value) noexcept { return truthy(valueRef(value)); }
 PTS_RUNTIME_API(pts_int_div) std::int64_t pts_int_div(std::int64_t a,std::int64_t b) { if(b==0)return 0;if(a==std::numeric_limits<std::int64_t>::min()&&b==-1)return a;return a/b; }
 PTS_RUNTIME_API(pts_int_mod) std::int64_t pts_int_mod(std::int64_t a,std::int64_t b) { if(b==0||(a==std::numeric_limits<std::int64_t>::min()&&b==-1))return 0;return a%b; }
 PTS_RUNTIME_API(pts_uint_div) std::uint64_t pts_uint_div(std::uint64_t a,std::uint64_t b) { return b==0?0:a/b; }
 PTS_RUNTIME_API(pts_uint_mod) std::uint64_t pts_uint_mod(std::uint64_t a,std::uint64_t b) { return b==0?0:a%b; }
-PTS_RUNTIME_API(pts_env_set) void pts_env_set(void* envHandle,const char* name,void* value) { if(envHandle)static_cast<Environment*>(envHandle)->values[name]=valueOf(value); }
+PTS_RUNTIME_API(pts_env_set) void pts_env_set(void* envHandle,const char* name,void* value) { if(envHandle)static_cast<Environment*>(envHandle)->values[name]=valueRef(value); }
+//ben yaptım codex: cache the stable unordered_map node address after the first loop-variable insertion.
+static Value* cachedEnvironmentValue(Environment* env,const char* name,void** cachedSlot) {
+    if(!env||!cachedSlot)return nullptr;
+    if(auto* slot=static_cast<Value*>(*cachedSlot))return slot;
+    auto [it,inserted]=env->values.try_emplace(name?name:"");
+    (void)inserted;
+    *cachedSlot=static_cast<void*>(&it->second);
+    return &it->second;
+}
+PTS_RUNTIME_API(pts_env_set_iter_slot) void pts_env_set_iter_slot(void* envHandle,const char* name,void* value,void** cachedSlot) {
+    if(auto* slot=cachedEnvironmentValue(static_cast<Environment*>(envHandle),name,cachedSlot))*slot=valueOf(value);
+}
 PTS_RUNTIME_API(pts_env_get) void* pts_env_get(void* envHandle,const char* name) { auto* env=static_cast<Environment*>(envHandle);const std::string_view key=name?name:"";for(auto* e=env;e;e=e->parent){if(key=="self"&&e->self)return box(e->self);auto it=e->values.find(key);if(it!=e->values.end())return box(it->second);if(e->self){const Value* f=objectField(*e->self,name);if(f)return box(*f);}}return nullptr; }
+PTS_RUNTIME_API(pts_env_value_slot) void* pts_env_value_slot(void* envHandle,const char* name) {
+    auto* env=static_cast<Environment*>(envHandle);
+    if(!env)return nullptr;
+    const auto found=env->values.find(name?name:"");
+    return found==env->values.end()?nullptr:static_cast<void*>(&found->second);
+}
+PTS_RUNTIME_API(pts_env_list_value) void* pts_env_list_value(void* envHandle,const char* name) {
+    auto* env=static_cast<Environment*>(envHandle);
+    if(!env)return nullptr;
+    const auto found=env->values.find(name?name:"");
+    if(found==env->values.end())return nullptr;
+    const auto* list=std::get_if<std::shared_ptr<ListValue>>(&found->second);
+    return list&&*list?list->get():nullptr;
+}
 PTS_RUNTIME_API(pts_null) void* pts_null() { return nullptr; }
 PTS_RUNTIME_API(pts_int) void* pts_int(std::int64_t value) { return box(value); }
 PTS_RUNTIME_API(pts_box_pin) void pts_box_pin(void* value) { temporaryValuesState().pin(value); }
@@ -11136,7 +11324,7 @@ PTS_RUNTIME_API(pts_color_count) std::uint64_t pts_color_count() { return sizeof
 PTS_RUNTIME_API(pts_color_generated_count) std::uint64_t pts_color_generated_count() { return 10000; }
 PTS_RUNTIME_API(pts_binary) void* pts_binary(const char* op,void* a,void* b) { return box(binary(op?op:"",valueOf(a),valueOf(b))); }
 PTS_RUNTIME_API(pts_unary) void* pts_unary(const char* op,void* a) { return box(unary(op?op:"",valueOf(a))); }
-PTS_RUNTIME_API(pts_truthy) bool pts_truthy(void* value) { return truthy(valueOf(value)); }
+PTS_RUNTIME_API(pts_truthy) bool pts_truthy(void* value) noexcept { return truthy(valueRef(value)); }
 PTS_RUNTIME_API(pts_get_member) void* pts_get_member(void* object,const char* name) { auto v=valueOf(object);if(auto o=std::get_if<std::shared_ptr<Object>>(&v)){const Value* field=objectField(**o,name?name:"");if(field)return box(*field);}return nullptr; }
 PTS_RUNTIME_API(pts_set_member) void pts_set_member(void* object,const char* name,void* value) { auto v=valueOf(object);if(auto o=std::get_if<std::shared_ptr<Object>>(&v))setObjectField(**o,name?name:"",valueOf(value)); }
 PTS_RUNTIME_API(pts_get_member_index) void* pts_get_member_index(void* object,std::int64_t index) { if(index<0)return nullptr;return boxedObjectFieldAt(object,static_cast<std::size_t>(index)); }
@@ -11150,6 +11338,69 @@ PTS_RUNTIME_API(pts_set_member_u64) void pts_set_member_u64(void* object,std::in
 PTS_RUNTIME_API(pts_set_member_f64) void pts_set_member_f64(void* object,std::int64_t index,double value) { if(index>=0)setObjectFieldAtValue(object,static_cast<std::size_t>(index),Value{value}); }
 PTS_RUNTIME_API(pts_set_member_bool) void pts_set_member_bool(void* object,std::int64_t index,bool value) { if(index>=0)setObjectFieldAtValue(object,static_cast<std::size_t>(index),Value{value}); }
 PTS_RUNTIME_API(pts_list_new) void* pts_list_new(bool flow) { auto list=std::make_shared<ListValue>();list->flow=flow;return box(list); }
+PTS_RUNTIME_API(pts_list_new_i64) void* pts_list_new_i64(bool flow) { auto list=std::make_shared<ListValue>();list->flow=flow;list->int64Storage=true;return box(list); }
+//ben yaptım codex: append native integers directly to known List<int> values without argument boxing or method-name dispatch.
+PTS_RUNTIME_API(pts_list_add_i64) void pts_list_add_i64(void* handle,std::int64_t value) { const Value& boxed=valueRef(handle);const auto* list=std::get_if<std::shared_ptr<ListValue>>(&boxed);if(!list||!*list)return;appendListInt64(**list,value); }
+PTS_RUNTIME_API(pts_list_add_i64_slot) void pts_list_add_i64_slot(void* listPointer,std::int64_t value) { auto* list=static_cast<ListValue*>(listPointer);if(!list)return;appendListInt64(*list,value); }
+PTS_RUNTIME_API(pts_list_i64_append_prepare_slot) std::int64_t* pts_list_i64_append_prepare_slot(void* listPointer,std::int64_t start,std::int64_t end) {
+    if(!listPointer||start>=end)return nullptr;
+    const std::uint64_t count=static_cast<std::uint64_t>(end)-static_cast<std::uint64_t>(start);
+    constexpr std::uint64_t minimumBatch=1024;
+    constexpr std::uint64_t maximumBatch=16u*1024u*1024u;
+    if(count<minimumBatch||count>maximumBatch)return nullptr;
+    auto* list=static_cast<ListValue*>(listPointer);
+    if(!list->int64Storage)return nullptr;
+    if(list->int64RangeKnown)materializeInt64Range(*list);
+    const std::size_t oldSize=list->int64Values.size();
+    if(count>static_cast<std::uint64_t>(list->int64Values.max_size()-oldSize))return nullptr;
+    const std::size_t newSize=oldSize+static_cast<std::size_t>(count);
+    list->int64Values.reserve(newSize);
+    if(!list->active.empty())list->active.resize(newSize,true);
+    return list->int64Values.resizeUninitialized(newSize);
+}
+PTS_RUNTIME_API(pts_list_add_i64_range_slot) std::int64_t pts_list_add_i64_range_slot(void* listPointer,std::int64_t start,std::int64_t end) {
+    auto* list=static_cast<ListValue*>(listPointer);
+    if(start>=end)return start;
+    if(!list)return end;
+    const std::uint64_t count=static_cast<std::uint64_t>(end)-static_cast<std::uint64_t>(start);
+    if(list->int64Storage&&list->active.empty()) {
+        const std::size_t oldSize=listElementCount(*list);
+        const std::size_t available=list->int64Values.max_size()-oldSize;
+        if(count>static_cast<std::uint64_t>(available))
+            throw std::length_error("List<int> range append exceeds maximum size.");
+        if(oldSize==0) {
+            list->int64RangeKnown=true;
+            list->int64RangeStart=start;
+            list->int64RangeEnd=end;
+            return end;
+        }
+        if(list->int64RangeKnown&&list->int64RangeEnd==start) {
+            list->int64RangeEnd=end;
+            return end;
+        }
+        if(list->int64RangeKnown)materializeInt64Range(*list);
+        const std::size_t materializedSize=list->int64Values.size();
+        const std::size_t newSize=materializedSize+static_cast<std::size_t>(count);
+        list->int64Values.resize(newSize);
+        std::iota(list->int64Values.begin()+static_cast<std::ptrdiff_t>(materializedSize),list->int64Values.end(),start);
+        list->int64RangeKnown=false;
+    } else {
+        for(std::int64_t value=start;value<end;++value)appendListInt64(*list,value);
+    }
+    return end;
+}
+PTS_RUNTIME_API(pts_list_size_i64_slot) std::int64_t pts_list_size_i64_slot(void* listPointer) { auto* list=static_cast<ListValue*>(listPointer);return list?static_cast<std::int64_t>(activeListSize(*list)):0; }
+PTS_RUNTIME_API(pts_list_i64_fast_view) bool pts_list_i64_fast_view(void* handle,const std::int64_t** data,std::int64_t* count,std::int64_t* start,bool* range) {
+    if(!data||!count||!start||!range)return false;
+    const Value& value=valueRef(handle);
+    const auto* list=std::get_if<std::shared_ptr<ListValue>>(&value);
+    if(!list||!*list||!(*list)->int64Storage||!(*list)->active.empty())return false;
+    *count=static_cast<std::int64_t>(listElementCount(**list));
+    *range=(*list)->int64RangeKnown;
+    *start=(*list)->int64RangeKnown?(*list)->int64RangeStart:0;
+    *data=(*list)->int64RangeKnown?nullptr:(*list)->int64Values.data();
+    return true;
+}
 static bool listIndex(const Value& indexValue,std::size_t& wanted) {
     if(const auto* value=std::get_if<std::int64_t>(&indexValue)) {
         if(*value<0)return false;
@@ -11377,6 +11628,73 @@ PTS_RUNTIME_API(pts_math_call) void* pts_math_call(const char* name,void** args,
 }
 PTS_RUNTIME_API(pts_system_call) void* pts_system_call(const char* name,void** args,int argc) {
     const std::string op = name ? name : "";
+    if ((op == "uninstall_current" || op == "kaldir_gecikmeli") && argc == 0) {
+        std::vector<wchar_t> executable(32768, L'\0'), localAppData(32768, L'\0'), tempPath(32768, L'\0');
+        const DWORD executableLength = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        const DWORD localLength = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData.data(), static_cast<DWORD>(localAppData.size()));
+        const DWORD tempLength = GetTempPathW(static_cast<DWORD>(tempPath.size()), tempPath.data());
+        if (!executableLength || executableLength >= executable.size() || !localLength || localLength >= localAppData.size() ||
+            !tempLength || tempLength >= tempPath.size()) return box(false);
+        const fs::path executablePath(std::wstring(executable.data(), executableLength));
+        std::error_code pathError;
+        const fs::path installDirectory = fs::weakly_canonical(executablePath.parent_path(), pathError);
+        if (pathError) return box(false);
+        const fs::path programsDirectory = fs::weakly_canonical(fs::path(std::wstring(localAppData.data(), localLength)) / L"Programs", pathError);
+        if (pathError) return box(false);
+        const std::wstring leaf = installDirectory.filename().wstring();
+        if (CompareStringOrdinal(leaf.c_str(), static_cast<int>(leaf.size()), L"PTS", -1, TRUE) != CSTR_EQUAL &&
+            CompareStringOrdinal(leaf.c_str(), static_cast<int>(leaf.size()), L"PRCYTERAS", -1, TRUE) != CSTR_EQUAL) return box(false);
+        const std::wstring parent = installDirectory.parent_path().wstring();
+        const std::wstring expectedParent = programsDirectory.wstring();
+        if (CompareStringOrdinal(parent.c_str(), static_cast<int>(parent.size()), expectedParent.c_str(),
+                                 static_cast<int>(expectedParent.size()), TRUE) != CSTR_EQUAL) return box(false);
+        const DWORD attributes = GetFileAttributesW(installDirectory.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return box(false);
+
+        auto powershellLiteral = [](std::wstring value) {
+            std::wstring escaped = L"'";
+            for (const wchar_t ch : value) { escaped.push_back(ch); if (ch == L'\'') escaped.push_back(L'\''); }
+            escaped.push_back(L'\'');
+            return escaped;
+        };
+        auto encodeCommand = [](const std::wstring& value) {
+            static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const auto* bytes = reinterpret_cast<const unsigned char*>(value.data());
+            const std::size_t length = value.size() * sizeof(wchar_t);
+            std::string encoded;
+            encoded.reserve(((length + 2) / 3) * 4);
+            for (std::size_t i = 0; i < length; i += 3) {
+                const unsigned int a = bytes[i];
+                const unsigned int b = i + 1 < length ? bytes[i + 1] : 0;
+                const unsigned int c = i + 2 < length ? bytes[i + 2] : 0;
+                encoded.push_back(alphabet[a >> 2]);
+                encoded.push_back(alphabet[((a & 3) << 4) | (b >> 4)]);
+                encoded.push_back(i + 1 < length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=');
+                encoded.push_back(i + 2 < length ? alphabet[c & 63] : '=');
+            }
+            return std::wstring(encoded.begin(), encoded.end());
+        };
+        const DWORD processId = GetCurrentProcessId();
+        const std::wstring script = L"$target=" + powershellLiteral(installDirectory.wstring()) +
+            L";$owner=" + std::to_wstring(processId) +
+            L";while(Get-Process -Id $owner -ErrorAction SilentlyContinue){Start-Sleep -Milliseconds 250};"+
+            L"Start-Sleep -Milliseconds 500;Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue";
+        std::vector<wchar_t> systemDirectory(32768, L'\0');
+        const UINT systemLength = GetSystemDirectoryW(systemDirectory.data(), static_cast<UINT>(systemDirectory.size()));
+        if (!systemLength || systemLength >= systemDirectory.size()) return box(false);
+        const fs::path powershell = fs::path(std::wstring(systemDirectory.data(), systemLength)) /
+            L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+        if (!fs::exists(powershell)) return box(false);
+        std::wstring command = L"\"" + powershell.wstring() +
+            L"\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodeCommand(script);
+        STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(powershell.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, tempPath.data(), &startup, &process)) return box(false);
+        CloseHandle(process.hThread); CloseHandle(process.hProcess);
+        return box(true);
+    }
     if ((op == "processes" || op == "surecler") && argc == 0) {
         auto list=std::make_shared<ListValue>();HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
         if(snapshot==INVALID_HANDLE_VALUE)return box(std::move(list));
@@ -11520,8 +11838,8 @@ PTS_RUNTIME_API(pts_string_call) void* pts_string_call(const char* name,void** a
     if((op=="trim"||op=="kirp")&&argc==1){std::size_t first=0,last=source.size();while(first<last&&std::isspace(static_cast<unsigned char>(source[first])))++first;while(last>first&&std::isspace(static_cast<unsigned char>(source[last-1])))--last;return box(source.substr(first,last-first));}
     if((op=="lower"||op=="lowercase"||op=="kucuk_harf")&&argc==1){std::wstring text=wide(source);if(!text.empty())CharLowerBuffW(text.data(),static_cast<DWORD>(text.size()));return box(utf8(text));}
     if((op=="upper"||op=="uppercase"||op=="buyuk_harf")&&argc==1){std::wstring text=wide(source);if(!text.empty())CharUpperBuffW(text.data(),static_cast<DWORD>(text.size()));return box(utf8(text));}
-    if((op=="to_int"||op=="parse_int"||op=="tamsayi")&&argc==1){try{std::size_t used=0;const auto value=std::stoll(source,&used,10);if(used!=source.size())return nullptr;return box(static_cast<std::int64_t>(value));}catch(...){return nullptr;}}
-    if((op=="to_float"||op=="parse_float"||op=="ondalik")&&argc==1){try{std::size_t used=0;const double value=std::stod(source,&used);if(used!=source.size()||!std::isfinite(value))return nullptr;return box(value);}catch(...){return nullptr;}}
+    if((op=="to_int"||op=="parse_int"||op=="tamsayi")&&argc==1){std::int64_t value=0;std::size_t used=0;if(!parseIntegerPrefix(source,value,used,10)||used!=source.size())return nullptr;return box(value);}
+    if((op=="to_float"||op=="parse_float"||op=="ondalik")&&argc==1){double value=0.0;std::size_t used=0;if(!parseDoublePrefix(source,value,used)||used!=source.size()||!std::isfinite(value))return nullptr;return box(value);}
     if((op=="split"||op=="bol")&&argc==2){const std::string separator=argumentString(args,1);auto list=std::make_shared<ListValue>();auto add=[&](std::string part){list->values.emplace_back(std::move(part));list->active.push_back(true);};
         if(separator.empty()){const auto points=boundaries(source);for(std::size_t i=1;i<points.size();++i)add(source.substr(points[i-1],points[i]-points[i-1]));}
         else {std::size_t begin=0,at=0;while((at=source.find(separator,begin))!=std::string::npos){add(source.substr(begin,at-begin));begin=at+separator.size();}add(source.substr(begin));}
@@ -11531,15 +11849,131 @@ PTS_RUNTIME_API(pts_string_call) void* pts_string_call(const char* name,void** a
     writeStderr("PRCYTERAS: String.");writeStderr(op);writeStderr(" icin parametre sayisi veya islem adi gecersiz.\n");return nullptr;
 }
 PTS_RUNTIME_API(pts_iter_begin) void* pts_iter_begin(void* handle) { auto v=valueOf(handle);if(auto list=std::get_if<std::shared_ptr<ListValue>>(&v))return new Iterator{*list,0};return nullptr; }
-PTS_RUNTIME_API(pts_iter_next) void* pts_iter_next(void* iteratorHandle) { auto* it=static_cast<Iterator*>(iteratorHandle);if(!it)return nullptr;while(it->index<it->list->values.size()){auto i=it->index++;if(it->list->active[i])return box(it->list->values[i]);}return nullptr; }
+PTS_RUNTIME_API(pts_iter_begin_i64) void* pts_iter_begin_i64(void* handle) { const Value& value=valueRef(handle);if(auto list=std::get_if<std::shared_ptr<ListValue>>(&value))return new Iterator{*list,0};return nullptr; }
+PTS_RUNTIME_API(pts_iter_end) void pts_iter_end(void* iteratorHandle) { delete static_cast<Iterator*>(iteratorHandle); }
+//ben yaptım codex: reuse one iterator-owned box instead of allocating a temporary box for every element.
+PTS_RUNTIME_API(pts_iter_next) void* pts_iter_next(void* iteratorHandle) { auto* it=static_cast<Iterator*>(iteratorHandle);if(!it)return nullptr;while(it->index<it->list->values.size()){auto i=it->index++;if(listElementIsActive(*it->list,i)){it->currentValue.value=it->list->values[i];it->currentValue.active=true;return &it->currentValue;}}it->currentValue.value=std::monostate{};return nullptr; }
+//ben yaptım codex: fetch the next live item and publish it to the loop variable in one runtime call.
+PTS_RUNTIME_API(pts_iter_next_env) void* pts_iter_next_env(void* iteratorHandle,void* envHandle,const char* name,void** cachedSlot) {
+    auto* it=static_cast<Iterator*>(iteratorHandle);
+    if(!it)return nullptr;
+    while(it->index<it->list->values.size()) {
+        const std::size_t index=it->index++;
+        if(index<it->list->active.size()&&!it->list->active[index])continue;
+        it->currentValue.value=it->list->values[index];
+        it->currentValue.active=true;
+        if(auto* slot=cachedEnvironmentValue(static_cast<Environment*>(envHandle),name,cachedSlot))*slot=it->currentValue.value;
+        return &it->currentValue;
+    }
+    it->currentValue.value=std::monostate{};
+    return nullptr;
+}
+PTS_RUNTIME_API(pts_iter_next_env_i64) bool pts_iter_next_env_i64(void* iteratorHandle,void* envHandle,const char* name,void** cachedSlot,std::int64_t* output) {
+    auto* it=static_cast<Iterator*>(iteratorHandle);
+    if(!it||!output)return false;
+    while(it->index<listElementCount(*it->list)) {
+        const std::size_t index=it->index++;
+        if(!listElementIsActive(*it->list,index))continue;
+        std::int64_t value = 0;
+        if(it->list->int64Storage) value=int64ListElement(*it->list,index);
+        else {
+            const auto* boxedValue=std::get_if<std::int64_t>(&it->list->values[index]);
+            if(!boxedValue) {
+                writeStderr("PRCYTERAS calisma zamani hatasi: List<int> dongusu tamsayi olmayan bir elemanla karsilasti.\n");
+                std::abort();
+            }
+            value=*boxedValue;
+        }
+        *output=value;
+        if(auto* slot=cachedEnvironmentValue(static_cast<Environment*>(envHandle),name,cachedSlot))*slot=value;
+        return true;
+    }
+    return false;
+}
+PTS_RUNTIME_API(pts_iter_publish_i64) void pts_iter_publish_i64(void* envHandle,const char* name,void** cachedSlot,std::int64_t value) {
+    if(auto* slot=cachedEnvironmentValue(static_cast<Environment*>(envHandle),name,cachedSlot))*slot=Value{value};
+}
+PTS_RUNTIME_API(pts_list_sum_i64_slot) std::int64_t pts_list_sum_i64_slot(void* handle,void* envHandle,const char* name,void** cachedSlot) {
+    const Value& value=valueRef(handle);
+    const auto* list=std::get_if<std::shared_ptr<ListValue>>(&value);
+    if(!list||!*list)return 0;
+    std::uint64_t sum=0;
+    std::int64_t last=0;
+    bool hasValue=false;
+    const std::size_t count=listElementCount(**list);
+    if((*list)->int64RangeKnown&&(*list)->int64Storage&&(*list)->active.empty()) {
+        const std::uint64_t rangeCount=int64RangeCount(**list);
+        const std::uint64_t start=static_cast<std::uint64_t>((*list)->int64RangeStart);
+        const std::uint64_t triangle=(rangeCount&1u)==0
+            ?(rangeCount/2)*(rangeCount-1)
+            :rangeCount*((rangeCount-1)/2);
+        sum=rangeCount*start+triangle;
+        hasValue=rangeCount!=0;
+        if(hasValue)last=(*list)->int64RangeEnd-1;
+    } else if((*list)->int64Storage&&(*list)->active.empty()) {
+        const auto& values=(*list)->int64Values;
+        const std::int64_t valueCount=static_cast<std::int64_t>(values.size());
+#if defined(PTS_RUNTIME_OPENMP)
+        if(valueCount>=262144) {
+            #pragma omp parallel for reduction(+:sum)
+            for(std::int64_t index=0;index<valueCount;++index)
+                sum+=static_cast<std::uint64_t>(values[static_cast<std::size_t>(index)]);
+        } else
+#endif
+        {
+            for(std::int64_t index=0;index<valueCount;++index)
+                sum+=static_cast<std::uint64_t>(values[static_cast<std::size_t>(index)]);
+        }
+        hasValue=!values.empty();
+        if(hasValue)last=values.back();
+    } else {
+        for(std::size_t index=0;index<count;++index) {
+            if(!listElementIsActive(**list,index))continue;
+            std::int64_t element=0;
+            if((*list)->int64Storage)element=int64ListElement(**list,index);
+            else {
+                const auto* boxedValue=std::get_if<std::int64_t>(&(*list)->values[index]);
+                if(!boxedValue) {
+                    writeStderr("PRCYTERAS calisma zamani hatasi: List<int> dongusu tamsayi olmayan bir elemanla karsilasti.\n");
+                    std::abort();
+                }
+                element=*boxedValue;
+            }
+            sum+=static_cast<std::uint64_t>(element);
+            last=element;
+            hasValue=true;
+        }
+    }
+    if(hasValue) {
+        if(auto* slot=cachedEnvironmentValue(static_cast<Environment*>(envHandle),name,cachedSlot))*slot=Value{last};
+    }
+    return static_cast<std::int64_t>(sum);
+}
 PTS_RUNTIME_API(pts_register_function) void pts_register_function(const char* name,void* function) { functionsState()[name]=reinterpret_cast<Function>(function); }
+PTS_RUNTIME_API(pts_main_exit_code) int pts_main_exit_code(void* handle) {
+    const Value& value=valueRef(handle);
+    if(const auto* signedCode=std::get_if<std::int64_t>(&value)) {
+        if(*signedCode==0)return 0;
+        if(*signedCode<0)return 1;
+        return static_cast<int>(std::min<std::int64_t>(*signedCode,255));
+    }
+    if(const auto* unsignedCode=std::get_if<std::uint64_t>(&value)) {
+        if(*unsignedCode==0)return 0;
+        return static_cast<int>(std::min<std::uint64_t>(*unsignedCode,255));
+    }
+    if(const auto* booleanCode=std::get_if<bool>(&value))return *booleanCode?1:0;
+    return 0;
+}
+PTS_RUNTIME_API(pts_exception_set) void pts_exception_set(void* value) { pendingExceptionState()=valueOf(value); }
+PTS_RUNTIME_API(pts_exception_pending) bool pts_exception_pending() { return pendingExceptionState().has_value(); }
+PTS_RUNTIME_API(pts_exception_take) void* pts_exception_take() { auto& pending=pendingExceptionState();if(!pending)return nullptr;void* value=box(*pending);pending.reset();return value; }
 PTS_RUNTIME_API(pts_register_class) void pts_register_class(const char* name) { classesState().try_emplace(name); }
 PTS_RUNTIME_API(pts_class_field) void pts_class_field(const char* type,const char* name,void* value,int bits,bool isUnsigned,int nativeKind) { auto& info=classesState()[type];const std::string fieldName=name?name:"";auto found=info.fieldIndices.find(fieldName);std::size_t index=0;if(found==info.fieldIndices.end()){index=info.fieldOrder.size();info.fieldIndices.emplace(fieldName,index);info.fieldOrder.push_back(fieldName);info.defaults.emplace_back();info.integerFieldTypes.emplace_back();info.nativeFieldKinds.emplace_back(0);}else index=found->second;if(bits>=4&&bits<=64){const IntegerFieldType fieldType{bits,isUnsigned};info.integerFields[fieldName]=fieldType;info.integerFieldTypes[index]=fieldType;}info.nativeFieldKinds[index]=nativeKind;info.defaults[index]=normalizeIntegerField(info,fieldName,valueOf(value)); }
 PTS_RUNTIME_API(pts_register_method) void pts_register_method(const char* type,const char* name,void* function) { classesState()[type].methods[name]=reinterpret_cast<Function>(function); }
-PTS_RUNTIME_API(pts_make) void* pts_make(const char* type,void** args,int argc) { auto object=std::make_shared<Object>();object->type=type?type:"";auto it=classesState().find(object->type);if(it!=classesState().end()){object->fields=it->second.defaults;object->nativeFields.resize(object->fields.size());for(int i=0;i<argc&&i<static_cast<int>(it->second.fieldOrder.size());++i){const std::size_t index=static_cast<std::size_t>(i);object->fields[index]=normalizeIntegerField(it->second,it->second.fieldOrder[index],argument(args,i));}for(std::size_t i=0;i<object->fields.size();++i)syncNativeField(*object,i,object->fields[i]);auto init=it->second.methods.find("init");if(init!=it->second.methods.end()){auto* env=new Environment();env->self=object;env->parent=&globalEnvironmentState();init->second(env,nullptr,0);}}return box(object); }
-PTS_RUNTIME_API(pts_native_data) void* pts_native_data(void* objectHandle) { const Value value=valueOf(objectHandle);const auto* object=std::get_if<std::shared_ptr<Object>>(&value);return object&&*object&&!(*object)->nativeFields.empty()?static_cast<void*>((*object)->nativeFields.data()):nullptr; }
+PTS_RUNTIME_API(pts_make) void* pts_make(const char* type,void** args,int argc) { auto object=std::make_shared<Object>();object->type=type?type:"";auto it=classesState().find(object->type);if(it!=classesState().end()){object->fields=it->second.defaults;object->nativeFields.resize(object->fields.size());for(int i=0;i<argc&&i<static_cast<int>(it->second.fieldOrder.size());++i){const std::size_t index=static_cast<std::size_t>(i);object->fields[index]=normalizeIntegerField(it->second,it->second.fieldOrder[index],argument(args,i));}for(std::size_t i=0;i<object->fields.size();++i)syncNativeField(*object,i,object->fields[i]);auto init=it->second.methods.find("init");if(init!=it->second.methods.end()){Environment env;env.self=object;env.parent=&globalEnvironmentState();init->second(&env,args,argc);}}return box(object); }
+PTS_RUNTIME_API(pts_native_data) void* pts_native_data(void* objectHandle) noexcept { const Value& value=valueRef(objectHandle);const auto* object=std::get_if<std::shared_ptr<Object>>(&value);return object&&*object&&!(*object)->nativeFields.empty()?static_cast<void*>((*object)->nativeFields.data()):nullptr; }
 PTS_RUNTIME_API(pts_call_global) void* pts_call_global(const char* name,void* env,void** args,int argc) { return callFunction(name?name:"",env,args,argc); }
-PTS_RUNTIME_API(pts_call_method) void* pts_call_method(void* receiver,const char* name,void** args,int argc) { return callMethod(valueOf(receiver),name?name:"",args,argc); }
+PTS_RUNTIME_API(pts_call_method) void* pts_call_method(void* receiver,const char* name,void** args,int argc) { const Value& boxed=valueRef(receiver);if(const auto* list=std::get_if<std::shared_ptr<ListValue>>(&boxed);list&&*list)return callMethod(boxed,name?name:"",args,argc);return callMethod(valueOf(receiver),name?name:"",args,argc); }
 PTS_RUNTIME_API(pts_engine_call) void* pts_engine_call(const char* name,void** args,int argc) { return engineCall(name?name:"",args,argc); }
 PTS_RUNTIME_API(pts_engine3d_call) void* pts_engine3d_call(const char* name,void** args,int argc) { return engine3DCall(name?name:"",args,argc); }
 PTS_RUNTIME_API(pts_ui_call) void* pts_ui_call(const char* name,void** args,int argc) { if(name&&std::string(name)=="draw_text")return engineCall("draw_text",args,argc);return nullptr; }
