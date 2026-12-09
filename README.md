@@ -1,12 +1,15 @@
-# PTS Beta 1.1                                 fikriniz varsa veya bir hata ile karşılaşırsanız hemen iletişime geçin:PRCYTERAS@proton.me
+# PTS Beta 1.1
 # 🚀 PRCYTERAS Beta 1.1
 
 ### ⬇️ [Kurulum Sihirbazını Doğrudan İndir (PTS-beta1.1-download.exe)](https://github.com/PRCYTERAS/PRCYTERAS-programming-language/releases/tag/v1.1.0-beta)
 > *kurulum sihirbazını tek tıkla indirip kurun*
 
 PTS (PRCYTERAS) is a programming language and compiler for native Windows x64 programs. The `ornekler` folder contains the included `.pts` learning examples.
+fikriniz varsa veya bir hata ile karşılaşırsanız hemen iletişime geçin:PRCYTERAS@proton.me
+🚀 PRCYTERAS Beta 1.1
 
 ## Türkçe
+
 
 Yeni bir CMD veya PowerShell penceresinde derleyin:
 
