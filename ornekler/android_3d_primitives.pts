@@ -1,0 +1,20 @@
+// PRCYTERAS Android OpenGL ES 2 temel 3B ornegi
+// Derleme: pts cargo android_3d_primitives.pts --android
+// Telefon ekrani dokunmatik girisi destekler; bu ornek klavye gerektirmez.
+
+fn main():
+    Engine3D.init_window(800, 600, "PTS Android 3D")
+    Engine3D.set_camera(0, 1, -7, 0, 0, 0, 65)
+    Engine3D.set_target_fps(60)
+
+    while Engine3D.is_running():
+        Engine3D.begin_frame("#111827")
+        Engine3D.draw_sky(12, 0.5)
+
+        float donus = Engine3D.time_seconds() * 35.0
+        Engine3D.draw_box(0, -1.3, 0, 14, 0.3, 14, Color.GREEN)
+        Engine3D.draw_cube(0, 0, 0, 2, donus, donus * 0.7, 0, Color.ORANGE)
+        Engine3D.draw_sphere(2.5, 0, 0, 0.9, Color.BLUE)
+        Engine3D.draw_box(-2.5, 0, 0, 1.2, 1.8, 1.2, Color.RED)
+
+        Engine3D.end_frame()

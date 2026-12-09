@@ -1,0 +1,33 @@
+// PRCYTERAS Android 2D dokunmatik ornegi
+// Derleme: pts cargo android_2d_dokunmatik.pts --android
+
+const int GENISLIK = 480
+const int YUKSEKLIK = 800
+
+fn main():
+    Engine.init_window(GENISLIK, YUKSEKLIK, "PTS Dokunmatik 2D")
+    int x = 220
+    int y = 320
+    int puan = 0
+
+    while Engine.is_running():
+        Engine.clear_screen("#111827")
+        UI.draw_text("PRCYTERAS Android 2D", 24, 28, 28, Color.WHITE)
+        UI.draw_text("Karakteri dokunmatik tuslarla hareket ettir", 24, 68, 16, Color.WHITE)
+        Engine.draw_image("assets/android_sprite.png", 200, 210, 80, 80)
+
+        if UI.button("SOL", 30, 680, 125, 80, Color.BLUE):
+            x -= 18
+        if UI.button("SAG", 325, 680, 125, 80, Color.BLUE):
+            x += 18
+        if UI.button("PUAN +1", 165, 680, 145, 80, Color.GREEN):
+            puan += 1
+
+        if x < 20:
+            x = 20
+        if x > GENISLIK - 20:
+            x = GENISLIK - 20
+
+        Engine.draw_circle(x, y, 24, Color.ORANGE)
+        UI.draw_text("Puan: " + string(puan), 24, 120, 22, Color.YELLOW)
+        Engine.render_frame()
