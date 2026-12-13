@@ -1,6 +1,10 @@
 # PTS/C+ Beta 1.1
 # 🚀 PRCYTERAS Beta 1.1
 
+<p align="center">
+  <img src="logo.jpg" alt="PRCYTERAS Logo" width="220">
+</p>
+
 ### ⬇️ [Kurulum Sihirbazını Doğrudan İndir (PTS-beta1.1-download.exe)](https://github.com/PRCYTERAS/PRCYTERAS-programming-language/releases/download/v1.1.0-beta/PTS-beta1.1-download.exe)
 > *kurulum sihirbazını tek tıkla indirip kurun*
 
