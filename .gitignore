@@ -1,0 +1,9 @@
+# Derleme ve Hata Ayiklama Ciktilari (Build Artifacts)
+*.exe
+*.pdb
+*.obj
+*.o
+*.a
+*.out
+.vs/
+build/
